@@ -17,37 +17,40 @@ struct ls_host_dev
 {
 	struct ls_espi_lpc_struct *parent;
     void __iomem *base;
-    struct work_struct irq_work;
 	struct ls_upstream_irq up_irq;
     struct ls_host_reg host_reg;
     int local_irq;
-    bool irq_need_report;
     struct ls_peri_ioport ioport[];
 };
 
-static void host_dev_up_irq_handle(struct work_struct *work)
+static irqreturn_t ls_host_dev_irq(int irq, void *arg)
 {
-    struct ls_host_dev *priv = container_of(work,struct ls_host_dev,irq_work);
-    bool pending,ret;
-    if(priv->irq_need_report)
+    struct ls_host_dev *priv = arg;
+    disable_irq_nosync(irq);
+    if(priv->up_irq.type & IRQ_TYPE_LEVEL_MASK)
     {
-        priv->irq_need_report = false;
-        if(priv->up_irq.type & IRQ_TYPE_LEVEL_MASK)
-        {
-            espi_lpc_set_level_irq(priv->parent,priv->up_irq.id,1);
-        }else
-        {
-            espi_lpc_raise_edge_irq(priv->parent,priv->up_irq.id);
-        }
+        espi_lpc_set_level_irq(priv->parent,priv->up_irq.id,1);
+    }else
+    {
+        espi_lpc_raise_edge_irq(priv->parent,priv->up_irq.id);
     }
+    return IRQ_HANDLED;
+}
+
+static void irq_state_update(struct ls_host_dev *priv)
+{
+    bool masked,pending;
+    int ret = irq_get_irqchip_state(priv->local_irq,IRQCHIP_STATE_MASKED,&masked);
+    BUG_ON(ret);
+    if(!masked)
+    {
+        return;
+    }
+    ret = irq_set_irqchip_state(priv->local_irq,IRQCHIP_STATE_PENDING,false);
+    BUG_ON(ret);
     ret = irq_get_irqchip_state(priv->local_irq,IRQCHIP_STATE_PENDING,&pending);
     BUG_ON(ret);
-    if(pending)
-    {
-        ret = irq_set_irqchip_state(priv->local_irq,IRQCHIP_STATE_PENDING,false);
-        BUG_ON(ret);
-        schedule_work(&priv->irq_work);
-    }else
+    if(!pending)
     {
         if(priv->up_irq.type & IRQ_TYPE_LEVEL_MASK)
         {
@@ -57,21 +60,13 @@ static void host_dev_up_irq_handle(struct work_struct *work)
     }
 }
 
-static irqreturn_t ls_host_dev_irq(int irq, void *arg)
-{
-    struct ls_host_dev *priv = arg;
-    disable_irq_nosync(irq);
-    priv->irq_need_report = true;
-    schedule_work(&priv->irq_work);
-    return IRQ_HANDLED;
-}
-
 static void host_reg_read(struct ls_peri_ioport *ioport,u8 size,void *res)
 {
     struct ls_host_dev *priv = ioport->ctx;
     u8 *val = res;
     u8 offset = ioport->addr - priv->host_reg.base;
     *val = ioread32(priv->base + sizeof(int)*offset);
+    irq_state_update(priv);
 }
 
 static void host_reg_write(struct ls_peri_ioport *ioport,u8 size,u8 *data)
@@ -79,6 +74,7 @@ static void host_reg_write(struct ls_peri_ioport *ioport,u8 size,u8 *data)
     struct ls_host_dev *priv = ioport->ctx;
     u8 offset = ioport->addr - priv->host_reg.base;
     iowrite32(*data,priv->base + sizeof(int)*offset);
+    irq_state_update(priv);
 }
 
 static int ls_host_dev_probe(struct platform_device *pdev)
@@ -158,7 +154,7 @@ static int ls_host_dev_probe(struct platform_device *pdev)
 		dev_err(dev, "cannot request irq\n");
         return rc;
     }
-    INIT_WORK(&priv->irq_work,host_dev_up_irq_handle);
+
 	platform_set_drvdata(pdev, priv);
 
     return 0;
