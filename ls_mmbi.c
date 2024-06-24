@@ -13,10 +13,10 @@
 #include "ls_espi_lpc_common.h"
 #define DEVICE_NAME	"ls-mmbi"
 #define MMBI_DESC_SIGNATURE "#MMBI$"
-#define SET_B_UP(mmbi) set_bit(1,(void *)&((mmbi)->ros.b2h_wp))
-#define CLR_B_UP(mmbi) clr_bit(1,(void *)&((mmbi)->ros.b2h_wp))
-#define SET_B_RST(mmbi) set_bit(0,(void *)&((mmbi)->ros.b2h_wp))
-#define CLR_B_RST(mmbi) clr_bit(0,(void *)&((mmbi)->ros.b2h_wp))
+// #define SET_B_UP(mmbi) set_bit(1,(void *)&((mmbi)->ros.b2h_wp))
+// #define CLR_B_UP(mmbi) clear_bit(1,(void *)&((mmbi)->ros.b2h_wp))
+// #define SET_B_RST(mmbi) set_bit(0,(void *)&((mmbi)->ros.b2h_wp))
+// #define CLR_B_RST(mmbi) clear_bit(0,(void *)&((mmbi)->ros.b2h_wp))
 
 
 struct host_ros
@@ -98,7 +98,7 @@ static void init_mmbi_mem(struct ls_mmbi *priv,u32 total_size)
     base->desc.bmc_int_t = 0;
     base->desc.bmc_int_l = 0;
     base->desc.bmc_int_v = 0;
-    SET_B_UP(base);
+    //SET_B_UP(base);
 }
 
 static bool mmbi_host_read(struct ls_peri_mem *mem,u32 addr, u8 size,void *res)

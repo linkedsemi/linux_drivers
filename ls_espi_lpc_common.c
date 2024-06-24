@@ -62,6 +62,7 @@ bool iord_short(struct ls_espi_lpc_struct *espi,u8 size,u16 addr,void *res)
 	}
 	return false;
 }
+EXPORT_SYMBOL(iord_short);
 
 bool iowr_short(struct ls_espi_lpc_struct *espi,u8 size,u16 addr,u8 *data)
 {
@@ -76,6 +77,7 @@ bool iowr_short(struct ls_espi_lpc_struct *espi,u8 size,u16 addr,u8 *data)
 	}
 	return false;
 }
+EXPORT_SYMBOL(iowr_short);
 
 bool memwr_short(struct ls_espi_lpc_struct *espi,u8 size,u32 addr,u8 *data)
 {
@@ -89,6 +91,7 @@ bool memwr_short(struct ls_espi_lpc_struct *espi,u8 size,u32 addr,u8 *data)
 	}
 	return false;
 }
+EXPORT_SYMBOL(memwr_short);
 
 bool memrd_short(struct ls_espi_lpc_struct *espi,u8 size,u32 addr,void *res)
 {
@@ -102,3 +105,6 @@ bool memrd_short(struct ls_espi_lpc_struct *espi,u8 size,u32 addr,void *res)
 	}
 	return false;
 }
+EXPORT_SYMBOL(memrd_short);
+
+MODULE_LICENSE("GPL");
