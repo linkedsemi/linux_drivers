@@ -60,7 +60,7 @@ static void serirq_int_set(struct ls_espi_lpc_struct *lpc,bool unmask)
 {
     u32 int_msk;
     unsigned long flags;
-    spin_lock_irqsave(&lpc->int_msk_lock,flags);
+    spin_lock_irqsave(&lpc->u.lpc.int_msk_lock,flags);
     int_msk = ioread32(lpc->base+LPC_INT_MSK);
     if(!unmask)
     {
@@ -70,7 +70,7 @@ static void serirq_int_set(struct ls_espi_lpc_struct *lpc,bool unmask)
         int_msk |= LPC_INT_SERIRQ_STOP;
     }
     iowrite32(int_msk,lpc->base+LPC_INT_MSK);
-    spin_unlock_irqrestore(&lpc->int_msk_lock,flags);
+    spin_unlock_irqrestore(&lpc->u.lpc.int_msk_lock,flags);
 }
 
 static irqreturn_t ls_lpc_irq(int irq, void *arg)
@@ -119,13 +119,13 @@ static irqreturn_t ls_lpc_irq(int irq, void *arg)
         u32 serirq_sent = ioread32(lpc->base+LPC_SERIRQ_SENT);
         u32 serirq_src;
         unsigned long flags;
-        spin_lock_irqsave(&lpc->serirq_src_lock,flags);
+        spin_lock_irqsave(&lpc->u.lpc.serirq_src_lock,flags);
         serirq_src = ioread32(lpc->base+LPC_CTRL2_SERIRQ_SRC);
-        serirq_src ^= (serirq_sent & lpc->serirq_edge_mask);
+        serirq_src ^= (serirq_sent & lpc->u.lpc.serirq_edge_mask);
         iowrite32(serirq_src,lpc->base+LPC_CTRL2_SERIRQ_SRC);
-        spin_unlock_irqrestore(&lpc->serirq_src_lock,flags);
+        spin_unlock_irqrestore(&lpc->u.lpc.serirq_src_lock,flags);
         iowrite32(LPC_INT_SERIRQ_STOP,lpc->base+LPC_INT_CLR);
-        if(!(serirq_src & lpc->serirq_edge_mask))
+        if(!(serirq_src & lpc->u.lpc.serirq_edge_mask))
         {
             serirq_int_set(lpc,false);
         }
@@ -155,12 +155,12 @@ static void lpc_send_edge_int_evt(struct ls_espi_lpc_struct *lpc,u8 idx)
 {
     u32 serirq;
     unsigned long flags;
-    lpc->serirq_edge_mask |= 1<<idx;
-    spin_lock_irqsave(&lpc->serirq_src_lock,flags);
+    lpc->u.lpc.serirq_edge_mask |= 1<<idx;
+    spin_lock_irqsave(&lpc->u.lpc.serirq_src_lock,flags);
     serirq = ioread32(lpc->base+LPC_CTRL2_SERIRQ_SRC);
     serirq |= 1<<idx;
     iowrite32(serirq,lpc->base+LPC_CTRL2_SERIRQ_SRC);
-    spin_unlock_irqrestore(&lpc->serirq_src_lock,flags);
+    spin_unlock_irqrestore(&lpc->u.lpc.serirq_src_lock,flags);
     serirq_int_set(lpc,true);
 }
 
@@ -168,7 +168,7 @@ static void lpc_send_level_int_evt(struct ls_espi_lpc_struct *lpc,u8 idx,u8 acti
 {
     unsigned long flags;
     u32 serirq;
-    spin_lock_irqsave(&lpc->serirq_src_lock,flags);
+    spin_lock_irqsave(&lpc->u.lpc.serirq_src_lock,flags);
     serirq = ioread32(lpc->base+LPC_CTRL2_SERIRQ_SRC);
     if(active)
     {
@@ -178,7 +178,7 @@ static void lpc_send_level_int_evt(struct ls_espi_lpc_struct *lpc,u8 idx,u8 acti
         serirq &= ~1<<idx;
     }
     iowrite32(serirq,lpc->base+LPC_CTRL2_SERIRQ_SRC);
-    spin_unlock_irqrestore(&lpc->serirq_src_lock,flags);
+    spin_unlock_irqrestore(&lpc->u.lpc.serirq_src_lock,flags);
 }
 
 static int ls_lpc_probe(struct platform_device *pdev)
@@ -217,6 +217,8 @@ static int ls_lpc_probe(struct platform_device *pdev)
 
 	INIT_LIST_HEAD(&priv->peri_io_list);
 	INIT_LIST_HEAD(&priv->peri_mem_list);
+	spin_lock_init(&priv->u.lpc.serirq_src_lock);
+	spin_lock_init(&priv->u.lpc.int_msk_lock);
 
 	platform_set_drvdata(pdev, priv);
 

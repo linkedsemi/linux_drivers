@@ -264,7 +264,7 @@ static void espi_vw_tx(struct ls_espi_lpc_struct *espi,u8 count,u8 idx,u8 val,..
 	u32 espi_stat;
 	u32 vw_first_word = val<<16|idx<<8|(count - 1);
 	u8 *vw_tx = vw_tx_buf_get(espi->base);
-	spin_lock_irqsave(&espi->vw_tx_lock,flags);
+	spin_lock_irqsave(&espi->u.espi.vw_tx_lock,flags);
 	do{
 		espi_stat = ioread32(espi->base+ESPI_STATUS);
 	}while(espi_stat & ESPI_SET_VWIRE_AVAIL);
@@ -289,7 +289,7 @@ static void espi_vw_tx(struct ls_espi_lpc_struct *espi,u8 count,u8 idx,u8 val,..
 	va_end(vargs);
 	iowrite32(vw_first_word,espi->base+ESPI_UP_VWIR_DAT);
 	iowrite32(ESPI_ALERT_SET|ESPI_SET_VWIRE_AVAIL,espi->base+ESPI_STATUS_SET);
-	spin_unlock_irqrestore(&espi->vw_tx_lock,flags);
+	spin_unlock_irqrestore(&espi->u.espi.vw_tx_lock,flags);
 }
 
 static void espi_send_boot_done(struct ls_espi_lpc_struct *espi)
@@ -386,9 +386,9 @@ static irqreturn_t ls_espi_irq(int irq, void *arg)
 	{
 		u32 dn_vwir_sys0 = ioread32(espi->base+ESPI_DN_VWIR_SYS0);
 		u8 s02 = dn_vwir_sys0>>16&0xf;
-		espi->slp_s3_n = s02&ESPI_SYS_EVT_2_SLP_S3_N ? 1:0;
-		espi->slp_s4_n = s02&ESPI_SYS_EVT_2_SLP_S4_N ? 1:0;
-		espi->slp_s5_n = s02&ESPI_SYS_EVT_2_SLP_S5_N ? 1:0;
+		espi->u.espi.slp_s3_n = s02&ESPI_SYS_EVT_2_SLP_S3_N ? 1:0;
+		espi->u.espi.slp_s4_n = s02&ESPI_SYS_EVT_2_SLP_S4_N ? 1:0;
+		espi->u.espi.slp_s5_n = s02&ESPI_SYS_EVT_2_SLP_S5_N ? 1:0;
 		iowrite32(ESPI_INT_DN_VWIR_S02,espi->base+ESPI_INT_CLR);
 	}
 	if(int_stt & ESPI_INT_DN_VWIR_S03)
@@ -399,8 +399,8 @@ static irqreturn_t ls_espi_irq(int irq, void *arg)
 		{
 			espi_send_oob_rst_ack(espi);
 		}
-		espi->pltrst_n = s03&ESPI_SYS_EVT_3_PLTRST_N ? 1:0;
-		espi->sus_stat_n = s03&ESPI_SYS_EVT_3_SUS_STAT_N ? 1:0;
+		espi->u.espi.pltrst_n = s03&ESPI_SYS_EVT_3_PLTRST_N ? 1:0;
+		espi->u.espi.sus_stat_n = s03&ESPI_SYS_EVT_3_SUS_STAT_N ? 1:0;
 		iowrite32(ESPI_INT_DN_VWIR_S03,espi->base+ESPI_INT_CLR);
 	}
 	if(int_stt & ESPI_INT_DN_VWIR_S07)
@@ -411,8 +411,8 @@ static irqreturn_t ls_espi_irq(int irq, void *arg)
 		{
 			espi_send_host_rst_ack(espi);
 		}
-		espi->nmiout_n = s07&ESPI_SYS_EVT_7_NMIOUT_N? 1:0;
-		espi->smiout_n = s07&ESPI_SYS_EVT_7_SMIOUT_N? 1:0;
+		espi->u.espi.nmiout_n = s07&ESPI_SYS_EVT_7_NMIOUT_N? 1:0;
+		espi->u.espi.smiout_n = s07&ESPI_SYS_EVT_7_SMIOUT_N? 1:0;
 		iowrite32(ESPI_INT_DN_VWIR_S07,espi->base+ESPI_INT_CLR);
 	}
 	if(int_stt & ESPI_INT_DN_RESET)
@@ -451,13 +451,13 @@ static int ls_espi_probe(struct platform_device *pdev)
 	if (!priv)
 		return -ENOMEM;
 	
-	priv->slp_s3_n = 1;
-	priv->slp_s4_n = 1;
-	priv->slp_s5_n = 1;
-	priv->pltrst_n = 1;
-	priv->sus_stat_n = 1;
-	priv->nmiout_n = 1;
-	priv->smiout_n = 1;
+	priv->u.espi.slp_s3_n = 1;
+	priv->u.espi.slp_s4_n = 1;
+	priv->u.espi.slp_s5_n = 1;
+	priv->u.espi.pltrst_n = 1;
+	priv->u.espi.sus_stat_n = 1;
+	priv->u.espi.nmiout_n = 1;
+	priv->u.espi.smiout_n = 1;
 	priv->raise_edge_irq = espi_send_edge_int_evt;
 	priv->set_level_irq = espi_send_level_int_evt;
 	
@@ -486,7 +486,7 @@ static int ls_espi_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&priv->peri_io_list);
 	INIT_LIST_HEAD(&priv->peri_mem_list);
 
-	spin_lock_init(&priv->vw_tx_lock);
+	spin_lock_init(&priv->u.espi.vw_tx_lock);
 	platform_set_drvdata(pdev, priv);
 
     espi_reg_init(priv->base);

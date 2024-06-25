@@ -39,18 +39,23 @@ struct ls_espi_lpc_struct
     struct list_head peri_mem_list;
     void (*raise_edge_irq)(struct ls_espi_lpc_struct *,u8);
     void (*set_level_irq)(struct ls_espi_lpc_struct *,u8,u8);
-	spinlock_t vw_tx_lock;
-    spinlock_t serirq_src_lock;
-    spinlock_t int_msk_lock;
-    u32 serirq_edge_mask;
-    u8 slp_s3_n:1,
-        slp_s4_n:1,
-        slp_s5_n:1,
-        pltrst_n:1,
-        sus_stat_n:1,
-        nmiout_n:1,
-        smiout_n:1;
-
+    union{
+        struct {
+            spinlock_t vw_tx_lock;
+            u8 slp_s3_n:1,
+                slp_s4_n:1,
+                slp_s5_n:1,
+                pltrst_n:1,
+                sus_stat_n:1,
+                nmiout_n:1,
+                smiout_n:1;
+        }espi;
+        struct {
+            spinlock_t serirq_src_lock;
+            spinlock_t int_msk_lock;
+            u32 serirq_edge_mask;
+        }lpc;
+    }u;
 };
 
 bool iord_short(struct ls_espi_lpc_struct *espi,u8 size,u16 addr,void *res);
