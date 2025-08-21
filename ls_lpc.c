@@ -160,8 +160,8 @@ static void lpc_send_edge_int_evt(struct ls_espi_lpc_struct *lpc,u8 idx)
     serirq = ioread32(lpc->base+LPC_CTRL2_SERIRQ_SRC);
     serirq |= 1<<idx;
     iowrite32(serirq,lpc->base+LPC_CTRL2_SERIRQ_SRC);
-    spin_unlock_irqrestore(&lpc->u.lpc.serirq_src_lock,flags);
     serirq_int_set(lpc,true);
+    spin_unlock_irqrestore(&lpc->u.lpc.serirq_src_lock,flags);
 }
 
 static void lpc_send_level_int_evt(struct ls_espi_lpc_struct *lpc,u8 idx,u8 active)

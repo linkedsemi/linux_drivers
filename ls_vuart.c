@@ -80,7 +80,8 @@ static void ls_vuart_stop_rx(struct uart_port *port)
 
 static void ls_vuart_start_tx(struct uart_port *port)
 {
-
+    struct ls_vuart *priv = container_of(port,struct ls_vuart,port);
+    priv->tx_callback(priv->cb_data);
 }
 
 static void ls_vuart_set_termios(struct uart_port *port,
@@ -127,7 +128,7 @@ static const struct uart_ops ls_vuart_ops = {
 	.config_port	= ls_vuart_config_port,
 };
 
-int ls_vuart_port_add(struct ls_vuart *vuart,struct device *dev,int id)
+int ls_vuart_port_add(struct ls_vuart *vuart,struct device *dev,int id,void (*tx_callback)(void *),void *cb_data)
 {
     if(id >= LS_VUART_NR_UARTS)
     {
@@ -139,6 +140,8 @@ int ls_vuart_port_add(struct ls_vuart *vuart,struct device *dev,int id)
     vuart->port.ops = &ls_vuart_ops;
     vuart->port.flags = UPF_BOOT_AUTOCONF;
     vuart->port.type = PORT_UNKNOWN;
+    vuart->tx_callback = tx_callback;
+    vuart->cb_data = cb_data;
     return uart_add_one_port(&ls_vuart_driver,&vuart->port);
 }
 EXPORT_SYMBOL(ls_vuart_port_add);

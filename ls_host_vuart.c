@@ -30,7 +30,8 @@ struct ls_host_vuart
     struct ls_host_reg host_reg;
     struct ls_peri_ioport ioport[8];
     struct host_vuart_reg vuart_reg;
-    bool level_up_irq_active;
+    spinlock_t get_iir_lock;
+    unsigned long level_up_irq_active;
     bool local_enabled;
 };
 
@@ -43,8 +44,10 @@ static u8 host_vuart_reg_get_iir(struct ls_host_vuart *priv)
 {
     bool tx_empty = true;
     u8 iir;
+    unsigned long flags;
+	spin_lock_irqsave(&priv->get_iir_lock,flags);
     iir = priv->vuart_reg.fcr&0x1?0xc0:0;
-    if((priv->vuart_reg.ier&0x1)&&host_vuart_reg_get_iir(priv))
+    if((priv->vuart_reg.ier&0x1)&&host_vuart_rx_available(priv))
     {
         iir |= 0x4;
     }else if((priv->vuart_reg.ier&0x2)&tx_empty)
@@ -54,6 +57,7 @@ static u8 host_vuart_reg_get_iir(struct ls_host_vuart *priv)
     {
         iir |= 0x1;
     }
+    spin_unlock_irqrestore(&priv->get_iir_lock,flags);
     return iir;
 }
 
@@ -63,10 +67,9 @@ static void host_vuart_report_inactive_level_up_irq(struct ls_host_vuart *priv)
     {
         if(priv->up_irq.type & IRQ_TYPE_LEVEL_MASK)
         {
-            if(priv->level_up_irq_active)
+            if(test_and_clear_bit(0,&priv->level_up_irq_active))
             {
                 espi_lpc_set_level_irq(priv->parent,priv->up_irq.id,0);
-                priv->level_up_irq_active = false;
             }
         }
     }
@@ -80,15 +83,19 @@ static void host_vuart_report_active_edge_level_up_irq(struct ls_host_vuart *pri
     }
     if(priv->up_irq.type & IRQ_TYPE_LEVEL_MASK)
     {
-        if(!priv->level_up_irq_active)
+        if(!test_and_set_bit(0,&priv->level_up_irq_active))
         {
             espi_lpc_set_level_irq(priv->parent,priv->up_irq.id,1);
-            priv->level_up_irq_active = true;
         }
     }else
     {
         espi_lpc_raise_edge_irq(priv->parent,priv->up_irq.id);
     }
+}
+
+static void host_vuart_rx_callback(void *data)
+{
+    host_vuart_report_active_edge_level_up_irq(data);
 }
 
 static void host_vuart_reg0_read(struct ls_peri_ioport *ioport,u8 size,void *res)
@@ -290,7 +297,8 @@ static int ls_host_vuart_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "id %d out of range\n", pdev->id);
 		return -EINVAL;
 	}
-    rc = ls_vuart_port_add(&priv->uartp,dev,pdev->id);
+	spin_lock_init(&priv->get_iir_lock);
+    rc = ls_vuart_port_add(&priv->uartp,dev,pdev->id,host_vuart_rx_callback,priv);
     if(rc)
     {
 		dev_err(dev, "ls_vuart_port_init() failed; err=%i\n", rc);
