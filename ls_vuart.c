@@ -25,18 +25,15 @@ static struct uart_driver ls_vuart_driver = {
 bool ls_vuart_local_tx_empty(struct ls_vuart *vuart)
 {
     struct uart_port *port = &vuart->port;
-	struct circ_buf *xmit = &port->state->xmit;
-    return !vuart->local_enabled||uart_circ_empty(xmit);
+    struct tty_port *tport = &port->state->port;
+    return !vuart->local_enabled||kfifo_is_empty(&tport->xmit_fifo);
 }
 EXPORT_SYMBOL(ls_vuart_local_tx_empty);
 
 u8 ls_vuart_get_tx_char(struct ls_vuart *vuart)
 {
     u8 val;
-    struct circ_buf *xmit = &vuart->port.state->xmit;
-    val = xmit->buf[xmit->tail++];
-    xmit->tail %= SERIAL_XMIT_SIZE;
-    vuart->port.icount.tx++;
+    uart_fifo_get(&vuart->port,&val);
     return val;
 }
 EXPORT_SYMBOL(ls_vuart_get_tx_char);
@@ -86,7 +83,7 @@ static void ls_vuart_start_tx(struct uart_port *port)
 
 static void ls_vuart_set_termios(struct uart_port *port,
 				 struct ktermios *termios,
-				 struct ktermios *old)
+				 const struct ktermios *old)
 {
 
 }

@@ -160,7 +160,7 @@ static int ls_host_dev_probe(struct platform_device *pdev)
     return 0;
 }
 
-static int ls_host_dev_remove(struct platform_device *pdev)
+static void ls_host_dev_remove(struct platform_device *pdev)
 {
     int i;
 	struct ls_host_dev *priv = platform_get_drvdata(pdev);
@@ -168,7 +168,6 @@ static int ls_host_dev_remove(struct platform_device *pdev)
     {
         espi_lpc_remove_ioport(&priv->ioport[i]);
     }
-    return 0;
 }
 
 static const struct of_device_id ls_host_dev_match[] = {

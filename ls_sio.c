@@ -191,12 +191,11 @@ static int ls_sio_probe(struct platform_device *pdev)
     return 0;
 }
 
-static int ls_sio_remove(struct platform_device *pdev)
+static void ls_sio_remove(struct platform_device *pdev)
 {
 	struct ls_sio *priv = platform_get_drvdata(pdev);
     SIO_PORT_REMOVE(2e);
     SIO_PORT_REMOVE(2f);
-    return 0;
 }
 
 static const struct of_device_id ls_sio_match[] = {

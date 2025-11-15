@@ -1,0 +1,143 @@
+#include "pcie-ls.h"
+
+struct ls_pcie_of_data {
+    enum dw_pcie_device_mode mode;
+};
+
+#define ATU_ROM_BAR_IDX 6
+
+void ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,u8 atu_idx,dma_addr_t vbios_addr,u32 size)
+{
+	struct dw_pcie *pci = &pcie->pci;
+	dw_pcie_prog_ep_inbound_atu(pci,func_no,atu_idx,PCIE_ATU_TYPE_MEM,vbios_addr,ATU_ROM_BAR_IDX);
+	dw_pcie_dbi_ro_wr_en(pci);
+
+	dw_pcie_ep_writel_dbi2(&pci->ep, func_no, PCI_ROM_ADDRESS, lower_32_bits(size - 1));
+	dw_pcie_ep_writel_dbi(&pci->ep, func_no, PCI_ROM_ADDRESS, PCI_ROM_ADDRESS_ENABLE);
+
+	dw_pcie_dbi_ro_wr_dis(pci);
+}
+EXPORT_SYMBOL(ls_pcie_ep_set_rom_bar);
+
+static void ls_pcie_remove(struct platform_device *pdev)
+{
+	struct ls_pcie *ls_pcie = platform_get_drvdata(pdev);
+    pci_epc_deinit_notify(ls_pcie->pci.ep.epc);
+    dw_pcie_ep_deinit(&ls_pcie->pci.ep);
+}
+
+static void ls_pcie_ep_init(struct dw_pcie_ep *ep)
+{
+	struct dw_pcie *pci = to_dw_pcie_from_ep(ep);
+	enum pci_barno bar;
+
+	for (bar = 0; bar < PCI_STD_NUM_BARS; bar++)
+		dw_pcie_ep_reset_bar(pci, bar);
+}
+
+static int ls_pcie_ep_raise_irq(struct dw_pcie_ep *ep, u8 func_no,
+				unsigned int type, u16 interrupt_num)
+{
+	struct dw_pcie *pci = to_dw_pcie_from_ep(ep);
+
+	switch (type) {
+	case PCI_IRQ_INTX:
+		return dw_pcie_ep_raise_intx_irq(ep, func_no);
+	case PCI_IRQ_MSI:
+		return dw_pcie_ep_raise_msi_irq(ep, func_no, interrupt_num);
+	case PCI_IRQ_MSIX:
+		return dw_pcie_ep_raise_msix_irq(ep, func_no, interrupt_num);
+	default:
+		dev_err(pci->dev, "UNKNOWN IRQ type\n");
+	}
+
+	return 0;
+}
+
+static const struct pci_epc_features ls_pcie_epc_features = {
+	.linkup_notifier = false,
+	.msi_capable = true,
+	.msix_capable = false,
+};
+
+static const struct pci_epc_features*
+ls_pcie_ep_get_features(struct dw_pcie_ep *ep)
+{
+    return &ls_pcie_epc_features;
+}
+
+static const struct dw_pcie_ep_ops pcie_ep_ops = {
+	.init = ls_pcie_ep_init,
+	.raise_irq = ls_pcie_ep_raise_irq,
+	.get_features = ls_pcie_ep_get_features,
+};
+
+static int ls_pcie_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+    const struct ls_pcie_of_data *of_data = of_device_get_match_data(dev);
+    int ret = 0;
+    if(!of_data)
+        return -EINVAL;
+
+    struct ls_pcie *ls_pcie = devm_kzalloc(dev,sizeof(*ls_pcie),GFP_KERNEL);
+    if(!ls_pcie)
+        return -ENOMEM;
+
+    ls_pcie->pci.dev = dev;
+    platform_set_drvdata(pdev,ls_pcie);
+    switch(of_data->mode)
+    {
+    case DW_PCIE_RC_TYPE:
+		dev_err(dev, "ls pcie rc not supported\n");
+        ret = -EINVAL;
+    break;
+    case DW_PCIE_EP_TYPE:
+        ls_pcie->pci.ep.ops = &pcie_ep_ops;
+        ret = dw_pcie_ep_init(&ls_pcie->pci.ep);
+        if(ret)
+            return ret;
+        ret = dw_pcie_ep_init_registers(&ls_pcie->pci.ep);
+        if(ret) {
+			dev_err(dev, "Failed to initialize DWC endpoint registers\n");
+            dw_pcie_ep_deinit(&ls_pcie->pci.ep);
+        }
+		pci_epc_init_notify(ls_pcie->pci.ep.epc);
+    break;
+    default:
+		dev_err(dev, "INVALID device type %d\n", of_data->mode);
+
+        ret = -EINVAL;
+    break;
+    }
+    return ret;
+}
+
+static const struct ls_pcie_of_data ls_pcie_rc_of_data = {
+    .mode = DW_PCIE_RC_TYPE,
+};
+
+static const struct ls_pcie_of_data ls_pcie_ep_of_data = {
+    .mode = DW_PCIE_EP_TYPE,
+};
+
+static const struct of_device_id ls_pcie_of_match[] = {
+	{ .compatible = "linkedsemi,ls-pcie-rc",.data = &ls_pcie_rc_of_data },
+	{ .compatible = "linkedsemi,ls-pcie-ep",.data = &ls_pcie_ep_of_data },
+	{},
+};
+MODULE_DEVICE_TABLE(of, ls_pcie_of_match);
+
+static struct platform_driver ls_pcie_driver = {
+    .probe = ls_pcie_probe,
+    .remove_new = ls_pcie_remove,
+    .driver = {
+        .name = "ls-pcie",
+        .of_match_table = ls_pcie_of_match,
+    },
+};
+module_platform_driver(ls_pcie_driver);
+MODULE_DESCRIPTION("PCIe controller driver for Linkedsemi SOCs");
+MODULE_LICENSE("GPL v2");
+
+

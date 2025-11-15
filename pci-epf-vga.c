@@ -1,0 +1,188 @@
+#include <linux/module.h>
+#include <linux/io.h>
+#include <linux/firmware.h>
+#include <linux/dma-mapping.h>
+#include <linux/pci_ids.h>
+#include <linux/pci-epc.h>
+#include <linux/pci-epf.h>
+#include <linux/pci_regs.h>
+#include "pcie-ls.h"
+#define FRAME_BUFFER_SIZE (16*1024*1024)
+#define VBIOS_FIRMWARE_FILE_NAME "vbios_fw.bin"
+#define VBIOS_BUF_SIZE (1*1024*1024)
+#define VGA_FUNC_NO 0
+#define VBIOS_IB_ATU_IDX 7
+struct pci_epf_vga{
+	struct pci_epf		*epf;
+	const struct firmware *vbios_fw;
+	dma_addr_t vbios_dma_addr;
+	void *vbios_buf;
+	void *fb_base;
+};
+
+static struct pci_epf_header vga_header = {
+	.vendorid	= PCI_ANY_ID,
+	.deviceid	= PCI_ANY_ID,
+	.baseclass_code = PCI_BASE_CLASS_DISPLAY,
+	.interrupt_pin	= PCI_INTERRUPT_INTA,
+};
+
+static int pci_epf_vga_epc_init(struct pci_epf *epf)
+{
+    return 0;
+}
+
+static void pci_epf_vga_epc_deinit(struct pci_epf *epf)
+{
+
+}
+
+static int pci_epf_vga_link_up(struct pci_epf *epf)
+{
+	return 0;
+}
+
+static int pci_epf_vga_link_down(struct pci_epf *epf)
+{
+	return 0;
+}
+
+static const struct pci_epc_event_ops pci_epf_vga_event_ops = {
+	.epc_init = pci_epf_vga_epc_init,
+	.epc_deinit = pci_epf_vga_epc_deinit,
+	.link_up = pci_epf_vga_link_up,
+	.link_down = pci_epf_vga_link_down,
+};
+
+static int pci_epf_vga_probe(struct pci_epf *epf,
+			      const struct pci_epf_device_id *id)
+{
+	struct pci_epf_vga *epf_vga;
+	struct device *dev = &epf->dev;
+
+	epf_vga = devm_kzalloc(dev, sizeof(*epf_vga), GFP_KERNEL);
+	if (!epf_vga)
+		return -ENOMEM;
+    epf->header = &vga_header;
+    epf->event_ops = &pci_epf_vga_event_ops;
+    epf_vga->epf = epf;
+    epf_set_drvdata(epf,epf_vga);
+    return 0;
+}
+
+static void pci_epf_vga_unbind(struct pci_epf *epf)
+{
+	struct pci_epf_vga *epf_vga = epf_get_drvdata(epf);
+	struct pci_epc *epc = epf->epc;
+	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[BAR_0]);
+	pci_epf_free_space(epf, epf_vga->fb_base, BAR_0,PRIMARY_INTERFACE);
+	release_firmware(epf_vga->vbios_fw);
+	dma_free_coherent(&epf->dev,VBIOS_BUF_SIZE,epf_vga->vbios_buf,epf_vga->vbios_dma_addr);
+}
+
+static int pci_epf_vga_bind(struct pci_epf *epf)
+{
+	struct pci_epf_vga *epf_vga = epf_get_drvdata(epf);
+    size_t vga_fb_size = FRAME_BUFFER_SIZE;
+	struct pci_epc *epc = epf->epc;
+	const struct pci_epc_features *epc_features;
+	struct device *dev = &epf->dev;
+	struct pci_epf_header *header = epf->header;
+	int ret;
+	if (epf->vfunc_no <= 1) {
+		ret = pci_epc_write_header(epc, epf->func_no, epf->vfunc_no, header);
+		if (ret) {
+			dev_err(dev, "Configuration header write failed\n");
+			return ret;
+		}
+	}
+	epc_features = pci_epc_get_features(epc, epf->func_no, epf->vfunc_no);
+	if (!epc_features) {
+		dev_err(dev, "epc_features not implemented\n");
+		return -EOPNOTSUPP;
+	}
+
+    epf_vga->vbios_buf = dma_alloc_coherent(dev,VBIOS_BUF_SIZE,&epf_vga->vbios_dma_addr, GFP_KERNEL);
+	if(!epf_vga->vbios_buf)
+	{
+		dev_err(dev, "vbios dma buf alloc fail\n");
+		return -ENOMEM;
+	}
+	ls_pcie_ep_set_rom_bar(dev_get_drvdata(epc->dev.parent),VGA_FUNC_NO,VBIOS_IB_ATU_IDX,epf_vga->vbios_dma_addr,VBIOS_BUF_SIZE);
+
+	ret = request_firmware_into_buf(&epf_vga->vbios_fw,VBIOS_FIRMWARE_FILE_NAME,dev,&epf_vga->vbios_dma_addr,VBIOS_BUF_SIZE);
+	if(ret)
+	{
+        dev_err(dev, "Failed to load vbios firmware\n");
+		goto free_vbios_buf;
+	}
+
+	epf_vga->fb_base = pci_epf_alloc_space(epf, vga_fb_size, BAR_0,
+				   epc_features, PRIMARY_INTERFACE);
+	if(!epf_vga->fb_base)
+	{
+		ret = -ENOMEM;
+        dev_err(dev, "Failed to alloc bar space\n");
+		goto release_fw;
+	}
+
+	ret = pci_epc_set_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[BAR_0]);
+    if (ret) {
+        dev_err(dev, "Failed to set BAR0\n");
+		goto free_epf_space;
+    }
+    return ret;
+
+free_epf_space:
+    pci_epf_free_space(epf, epf_vga->fb_base, BAR_0,PRIMARY_INTERFACE);
+release_fw:
+	release_firmware(epf_vga->vbios_fw);
+free_vbios_buf:
+	dma_free_coherent(&epf->dev,VBIOS_BUF_SIZE,epf_vga->vbios_buf,epf_vga->vbios_dma_addr);
+	return ret;
+}
+
+static const struct pci_epf_ops ops = {
+	.unbind	= pci_epf_vga_unbind,
+	.bind	= pci_epf_vga_bind,
+};
+
+static const struct pci_epf_device_id pci_epf_vga_ids[] = {
+	{
+		.name = "pci_epf_vga",
+	},
+	{},
+};
+
+static struct pci_epf_driver pci_epf_vga_driver = {
+	.driver.name	= "pci_epf_vga",
+	.probe		= pci_epf_vga_probe,
+	.id_table	= pci_epf_vga_ids,
+	.ops		= &ops,
+	.owner		= THIS_MODULE,
+};
+
+static int __init pci_epf_vga_init(void)
+{
+	int ret;
+
+
+	ret = pci_epf_register_driver(&pci_epf_vga_driver);
+	if (ret) {
+		pr_err("Failed to register pci epf test driver --> %d\n", ret);
+		return ret;
+	}
+
+	return 0;
+}
+
+module_init(pci_epf_vga_init);
+
+static void __exit pci_epf_vga_exit(void)
+{
+	pci_epf_unregister_driver(&pci_epf_vga_driver);
+}
+module_exit(pci_epf_vga_exit);
+
+MODULE_DESCRIPTION("PCI EPF VGA DRIVER");
+MODULE_LICENSE("GPL v2");

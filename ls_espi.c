@@ -495,10 +495,9 @@ static int ls_espi_probe(struct platform_device *pdev)
     return 0;
 }
 
-static int ls_espi_remove(struct platform_device *pdev)
+static void ls_espi_remove(struct platform_device *pdev)
 {
 
-    return 0;
 }
 
 static const struct of_device_id ls_espi_match[] = {

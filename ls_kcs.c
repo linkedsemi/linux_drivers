@@ -287,7 +287,7 @@ static int ls_kcs_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int ls_kcs_remove(struct platform_device *pdev)
+static void ls_kcs_remove(struct platform_device *pdev)
 {
 	struct ls_kcs_bmc *priv = platform_get_drvdata(pdev);
 	struct kcs_bmc_device *kcs_bmc = &priv->kcs_bmc;
@@ -298,7 +298,6 @@ static int ls_kcs_remove(struct platform_device *pdev)
 	// npcm7xx_kcs_enable_channel(kcs_bmc, false);
 	// npcm7xx_kcs_irq_mask_update(kcs_bmc, (KCS_BMC_EVENT_TYPE_IBF | KCS_BMC_EVENT_TYPE_OBE), 0);
 
-	return 0;
 }
 
 static const struct of_device_id ls_kcs_bmc_match[] = {

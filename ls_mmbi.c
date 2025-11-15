@@ -207,12 +207,10 @@ static int ls_mmbi_probe(struct platform_device *pdev)
     return 0;
 }
 
-static int ls_mmbi_remove(struct platform_device *pdev)
+static void ls_mmbi_remove(struct platform_device *pdev)
 {
 	struct ls_mmbi *priv = platform_get_drvdata(pdev);
     espi_lpc_remove_mem(&priv->mem);
-
-    return 0;
 }
 
 static const struct of_device_id ls_mmbi_match[] = {

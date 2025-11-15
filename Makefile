@@ -1,4 +1,4 @@
-KDIR ?= /home/wsl/zynq/ax_peta/build/tmp/work/zynq_generic-xilinx-linux-gnueabi/linux-xlnx/5.15.36+git999-r0/linux-xlnx-5.15.36+git999/ 
+KDIR ?= /home/wsl/zynq/z7p/build/tmp/work/zynqmp_generic_xczu7ev-amd-linux/linux-xlnx/6.12.10+git/linux-xlnx-6.12.10+git/
 
 all:
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
