@@ -76,13 +76,18 @@ static int ls_pcie_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
     const struct ls_pcie_of_data *of_data = of_device_get_match_data(dev);
+    dev_info(dev, "ls pcie probe entry\n");
     int ret = 0;
-    if(!of_data)
+    if(!of_data){
+		dev_err(dev, "of_device_get_match_data fail\n");
         return -EINVAL;
+    }
 
     struct ls_pcie *ls_pcie = devm_kzalloc(dev,sizeof(*ls_pcie),GFP_KERNEL);
-    if(!ls_pcie)
+    if(!ls_pcie){
+		dev_err(dev, "ls pcie devm_kzalloc fail\n");
         return -ENOMEM;
+    }
 
     ls_pcie->pci.dev = dev;
     platform_set_drvdata(pdev,ls_pcie);
@@ -94,14 +99,22 @@ static int ls_pcie_probe(struct platform_device *pdev)
     break;
     case DW_PCIE_EP_TYPE:
         ls_pcie->pci.ep.ops = &pcie_ep_ops;
+        dev_info(dev, "dw_pcie_ep_init\n");
+
         ret = dw_pcie_ep_init(&ls_pcie->pci.ep);
-        if(ret)
+        if(ret){
+			dev_err(dev, "dw_pcie_ep_init fail,%d\n",ret);
             return ret;
+        }
+        dev_info(dev, "dw_pcie_ep_init_registers\n");
+
         ret = dw_pcie_ep_init_registers(&ls_pcie->pci.ep);
         if(ret) {
-			dev_err(dev, "Failed to initialize DWC endpoint registers\n");
+			dev_err(dev, "dw_pcie_ep_init_registers fail,%d\n",ret);
             dw_pcie_ep_deinit(&ls_pcie->pci.ep);
         }
+        dev_info(dev, "pci_epc_init_notify\n");
+        
 		pci_epc_init_notify(ls_pcie->pci.ep.epc);
     break;
     default:
