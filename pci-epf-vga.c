@@ -7,6 +7,8 @@
 #include <linux/pci-epf.h>
 #include <linux/pci_regs.h>
 #include "pcie-ls.h"
+#define VGA_VENDOR_ID 0x1234
+#define VGA_DEVICE_ID 0x1111
 #define FRAME_BUFFER_SIZE (16*1024*1024)
 #define VBIOS_FIRMWARE_FILE_NAME "vbios_fw.bin"
 #define VBIOS_BUF_SIZE (1*1024*1024)
@@ -21,29 +23,33 @@ struct pci_epf_vga{
 };
 
 static struct pci_epf_header vga_header = {
-	.vendorid	= PCI_ANY_ID,
-	.deviceid	= PCI_ANY_ID,
+	.vendorid	= VGA_VENDOR_ID,
+	.deviceid	= VGA_DEVICE_ID,
 	.baseclass_code = PCI_BASE_CLASS_DISPLAY,
+	.subclass_code = PCI_CLASS_DISPLAY_VGA & 0xff,
 	.interrupt_pin	= PCI_INTERRUPT_INTA,
 };
 
 static int pci_epf_vga_epc_init(struct pci_epf *epf)
 {
+	dev_info(&epf->dev, "pci_epf_vga_epc_init called\n");
     return 0;
 }
 
 static void pci_epf_vga_epc_deinit(struct pci_epf *epf)
 {
-
+	dev_info(&epf->dev, "pci_epf_vga_epc_deinit called\n");
 }
 
 static int pci_epf_vga_link_up(struct pci_epf *epf)
 {
+	dev_info(&epf->dev, "pci_epf_vga_link_up called\n");
 	return 0;
 }
 
 static int pci_epf_vga_link_down(struct pci_epf *epf)
 {
+	dev_info(&epf->dev, "pci_epf_vga_link_down called\n");
 	return 0;
 }
 
@@ -86,7 +92,7 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
     size_t vga_fb_size = FRAME_BUFFER_SIZE;
 	struct pci_epc *epc = epf->epc;
 	const struct pci_epc_features *epc_features;
-	struct device *dev = &epf->dev;
+	struct device *dev = &epc->dev;
 	struct pci_epf_header *header = epf->header;
 	int ret;
 	if (epf->vfunc_no <= 1) {
@@ -138,7 +144,7 @@ free_epf_space:
 release_fw:
 	release_firmware(epf_vga->vbios_fw);
 free_vbios_buf:
-	dma_free_coherent(&epf->dev,VBIOS_BUF_SIZE,epf_vga->vbios_buf,epf_vga->vbios_dma_addr);
+	dma_free_coherent(dev,VBIOS_BUF_SIZE,epf_vga->vbios_buf,epf_vga->vbios_dma_addr);
 	return ret;
 }
 
