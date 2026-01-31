@@ -88,7 +88,12 @@ static int ls_pcie_probe(struct platform_device *pdev)
 		dev_err(dev, "ls pcie devm_kzalloc fail\n");
         return -ENOMEM;
     }
-
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
+    if(ret)
+    {
+        dev_err(dev, "dma_set_mask_and_coherent fail,%d\n",ret);
+        return ret;
+    }
     ls_pcie->pci.dev = dev;
     platform_set_drvdata(pdev,ls_pcie);
     switch(of_data->mode)
@@ -106,6 +111,15 @@ static int ls_pcie_probe(struct platform_device *pdev)
 			dev_err(dev, "dw_pcie_ep_init fail,%d\n",ret);
             return ret;
         }
+
+        dev_info(dev,"pci->dbi_base=0x%p\n",ls_pcie->pci.dbi_base);
+        dev_info(dev,"pci->dbi_base2=0x%p\n",ls_pcie->pci.dbi_base2);
+        dev_info(dev,"pci->atu_base=0x%p\n",ls_pcie->pci.atu_base);
+        dev_info(dev,"pci->atu_size=0x%lx\n",ls_pcie->pci.atu_size);
+        dev_info(dev,"pci->atu_phys_addr=0x%llx\n",ls_pcie->pci.atu_phys_addr);
+        dev_info(dev,"pci->dbi_phys_addr=0x%llx\n",ls_pcie->pci.dbi_phys_addr);
+        dev_info(dev,"pci->edma.reg_base=0x%p\n",ls_pcie->pci.edma.reg_base);
+        
         dev_info(dev, "dw_pcie_ep_init_registers\n");
 
         ret = dw_pcie_ep_init_registers(&ls_pcie->pci.ep);

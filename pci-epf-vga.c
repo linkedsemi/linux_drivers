@@ -12,7 +12,6 @@
 #define FRAME_BUFFER_SIZE (16*1024*1024)
 #define VBIOS_FIRMWARE_FILE_NAME "vbios_fw.bin"
 #define VBIOS_BUF_SIZE (1*1024*1024)
-#define VGA_FUNC_NO 0
 #define VBIOS_IB_ATU_IDX 7
 struct pci_epf_vga{
 	struct pci_epf		*epf;
@@ -92,8 +91,9 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
     size_t vga_fb_size = FRAME_BUFFER_SIZE;
 	struct pci_epc *epc = epf->epc;
 	const struct pci_epc_features *epc_features;
-	struct device *dev = &epc->dev;
+	struct device *dev = &epf->dev;
 	struct pci_epf_header *header = epf->header;
+	struct ls_pcie *ls_pcie = dev_get_drvdata(epc->dev.parent);
 	int ret;
 	if (epf->vfunc_no <= 1) {
 		ret = pci_epc_write_header(epc, epf->func_no, epf->vfunc_no, header);
@@ -108,18 +108,18 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
 		return -EOPNOTSUPP;
 	}
 
-    epf_vga->vbios_buf = dma_alloc_coherent(dev,VBIOS_BUF_SIZE,&epf_vga->vbios_dma_addr, GFP_KERNEL);
+    epf_vga->vbios_buf = dma_alloc_coherent(ls_pcie->pci.dev,VBIOS_BUF_SIZE,&epf_vga->vbios_dma_addr, GFP_KERNEL);
 	if(!epf_vga->vbios_buf)
 	{
-		dev_err(dev, "vbios dma buf alloc fail\n");
+		dev_err(ls_pcie->pci.dev, "vbios dma buf alloc fail\n");
 		return -ENOMEM;
 	}
-	ls_pcie_ep_set_rom_bar(dev_get_drvdata(epc->dev.parent),VGA_FUNC_NO,VBIOS_IB_ATU_IDX,epf_vga->vbios_dma_addr,VBIOS_BUF_SIZE);
+	ls_pcie_ep_set_rom_bar(ls_pcie,epf->func_no,VBIOS_IB_ATU_IDX,epf_vga->vbios_dma_addr,VBIOS_BUF_SIZE);
 
-	ret = request_firmware_into_buf(&epf_vga->vbios_fw,VBIOS_FIRMWARE_FILE_NAME,dev,&epf_vga->vbios_dma_addr,VBIOS_BUF_SIZE);
+	ret = request_firmware_into_buf(&epf_vga->vbios_fw,VBIOS_FIRMWARE_FILE_NAME,dev,epf_vga->vbios_buf,VBIOS_BUF_SIZE);
 	if(ret)
 	{
-        dev_err(dev, "Failed to load vbios firmware\n");
+        dev_err(dev, "Failed to load vbios firmware,%d\n", ret);
 		goto free_vbios_buf;
 	}
 
@@ -144,7 +144,7 @@ free_epf_space:
 release_fw:
 	release_firmware(epf_vga->vbios_fw);
 free_vbios_buf:
-	dma_free_coherent(dev,VBIOS_BUF_SIZE,epf_vga->vbios_buf,epf_vga->vbios_dma_addr);
+	dma_free_coherent(ls_pcie->pci.dev,VBIOS_BUF_SIZE,epf_vga->vbios_buf,epf_vga->vbios_dma_addr);
 	return ret;
 }
 
