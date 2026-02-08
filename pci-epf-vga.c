@@ -26,7 +26,7 @@ static struct pci_epf_header vga_header = {
 	.deviceid	= VGA_DEVICE_ID,
 	.baseclass_code = PCI_BASE_CLASS_DISPLAY,
 	.subclass_code = PCI_CLASS_DISPLAY_VGA & 0xff,
-	.interrupt_pin	= PCI_INTERRUPT_INTA,
+	.interrupt_pin	= PCI_INTERRUPT_UNKNOWN,
 };
 
 static int pci_epf_vga_epc_init(struct pci_epf *epf)
@@ -79,6 +79,7 @@ static void pci_epf_vga_unbind(struct pci_epf *epf)
 {
 	struct pci_epf_vga *epf_vga = epf_get_drvdata(epf);
 	struct pci_epc *epc = epf->epc;
+	dev_info(&epf->dev, "pci_epf_vga_unbind called\n");
 	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[BAR_0]);
 	pci_epf_free_space(epf, epf_vga->fb_base, BAR_0,PRIMARY_INTERFACE);
 	release_firmware(epf_vga->vbios_fw);
@@ -95,12 +96,11 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
 	struct pci_epf_header *header = epf->header;
 	struct ls_pcie *ls_pcie = dev_get_drvdata(epc->dev.parent);
 	int ret;
-	if (epf->vfunc_no <= 1) {
-		ret = pci_epc_write_header(epc, epf->func_no, epf->vfunc_no, header);
-		if (ret) {
-			dev_err(dev, "Configuration header write failed\n");
-			return ret;
-		}
+	dev_info(&epf->dev, "pci_epf_vga_bind called\n");
+	ret = pci_epc_write_header(epc, epf->func_no, epf->vfunc_no, header);
+	if (ret) {
+		dev_err(dev, "Configuration header write failed\n");
+		return ret;
 	}
 	epc_features = pci_epc_get_features(epc, epf->func_no, epf->vfunc_no);
 	if (!epc_features) {
