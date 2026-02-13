@@ -19,11 +19,14 @@
 #include <linux/types.h>
 #include "pcie-designware.h"
 
+#define LS_PCIE_MAX_FUNC 8
 struct ls_pcie {
     struct dw_pcie pci;
-
+    u8 rom_bar_atu[LS_PCIE_MAX_FUNC];
 };
-void ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,u8 atu_idx,dma_addr_t vbios_addr,u32 size);
+
+int ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,dma_addr_t vbios_addr,u32 size);
+void ls_pcie_ep_clear_rom_bar(struct ls_pcie *pcie,u8 func_no);
 
 #endif
 

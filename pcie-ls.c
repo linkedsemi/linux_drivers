@@ -6,18 +6,49 @@ struct ls_pcie_of_data {
 
 #define ATU_ROM_BAR_IDX 6
 
-void ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,u8 atu_idx,dma_addr_t vbios_addr,u32 size)
+int ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,dma_addr_t vbios_addr,u32 size)
 {
 	struct dw_pcie *pci = &pcie->pci;
-	dw_pcie_prog_ep_inbound_atu(pci,func_no,atu_idx,PCIE_ATU_TYPE_MEM,vbios_addr,ATU_ROM_BAR_IDX);
-	dw_pcie_dbi_ro_wr_en(pci);
+    struct dw_pcie_ep *ep = &pci->ep;
+	u32 free_win = find_first_zero_bit(ep->ib_window_map, pci->num_ib_windows);
+	int ret = dw_pcie_prog_ep_inbound_atu(pci,func_no,free_win,PCIE_ATU_TYPE_MEM,vbios_addr,ATU_ROM_BAR_IDX);
+    
+    if (ret) {
+        dev_err(pci->dev, "Failed to program inbound ATU\n");
+        return ret;
+    }
+    pcie->rom_bar_atu[func_no] = free_win + 1;
+	set_bit(free_win, ep->ib_window_map);
+
+    dw_pcie_dbi_ro_wr_en(pci);
 
 	dw_pcie_ep_writel_dbi2(&pci->ep, func_no, PCI_ROM_ADDRESS, lower_32_bits(size - 1));
 	dw_pcie_ep_writel_dbi(&pci->ep, func_no, PCI_ROM_ADDRESS, PCI_ROM_ADDRESS_ENABLE);
 
 	dw_pcie_dbi_ro_wr_dis(pci);
+    return 0;
 }
 EXPORT_SYMBOL(ls_pcie_ep_set_rom_bar);
+
+void ls_pcie_ep_clear_rom_bar(struct ls_pcie *pcie,u8 func_no)
+{
+    struct dw_pcie *pci = &pcie->pci;
+    struct dw_pcie_ep *ep = &pci->ep;
+
+    dw_pcie_dbi_ro_wr_en(pci);
+
+    dw_pcie_ep_writel_dbi2(&pci->ep, func_no, PCI_ROM_ADDRESS, 0x0);
+    dw_pcie_ep_writel_dbi(&pci->ep, func_no, PCI_ROM_ADDRESS, 0x0);
+
+    dw_pcie_dbi_ro_wr_dis(pci);
+
+    if(pcie->rom_bar_atu[func_no])
+    {
+        clear_bit(pcie->rom_bar_atu[func_no] - 1, ep->ib_window_map);
+        pcie->rom_bar_atu[func_no] = 0;
+    }
+}
+EXPORT_SYMBOL(ls_pcie_ep_clear_rom_bar);
 
 static void ls_pcie_remove(struct platform_device *pdev)
 {

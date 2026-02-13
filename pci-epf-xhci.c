@@ -55,6 +55,13 @@ static int pci_epf_xhci_bind(struct pci_epf *epf)
 	epf->bar[BAR_0].flags |= PCI_BASE_ADDRESS_MEM_TYPE_32;
 	epf->bar[BAR_0].phys_addr = res->start;
 	epf->bar[BAR_0].addr = devm_ioremap_resource(&pdev->dev, res);
+	// #define BAR_0_SIZE 65536
+	// dma_addr_t phys_addr;
+	// void *vaddr = dmam_alloc_coherent(ls_pcie->pci.dev,BAR_0_SIZE,&phys_addr, GFP_KERNEL);
+	// epf->bar[BAR_0].phys_addr = phys_addr;
+	// epf->bar[BAR_0].addr = vaddr;
+	// epf->bar[BAR_0].size = BAR_0_SIZE;
+	// memset(vaddr, 0, BAR_0_SIZE);
 	if (IS_ERR(epf->bar[BAR_0].addr)) {
 		dev_err(dev, "Failed to ioremap xhci xhci memory\n");
 		return PTR_ERR(epf->bar[BAR_0].addr);

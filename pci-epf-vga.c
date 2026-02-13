@@ -12,7 +12,6 @@
 #define FRAME_BUFFER_SIZE (16*1024*1024)
 #define VBIOS_FIRMWARE_FILE_NAME "vbios_fw.bin"
 #define VBIOS_BUF_SIZE (1*1024*1024)
-#define VBIOS_IB_ATU_IDX 7
 struct pci_epf_vga{
 	struct pci_epf		*epf;
 	const struct firmware *vbios_fw;
@@ -79,7 +78,9 @@ static void pci_epf_vga_unbind(struct pci_epf *epf)
 {
 	struct pci_epf_vga *epf_vga = epf_get_drvdata(epf);
 	struct pci_epc *epc = epf->epc;
+	struct ls_pcie *ls_pcie = dev_get_drvdata(epc->dev.parent);
 	dev_info(&epf->dev, "pci_epf_vga_unbind called\n");
+	ls_pcie_ep_clear_rom_bar(ls_pcie,epf->func_no);
 	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[BAR_0]);
 	pci_epf_free_space(epf, epf_vga->fb_base, BAR_0,PRIMARY_INTERFACE);
 	release_firmware(epf_vga->vbios_fw);
@@ -114,7 +115,14 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
 		dev_err(ls_pcie->pci.dev, "vbios dma buf alloc fail\n");
 		return -ENOMEM;
 	}
-	ls_pcie_ep_set_rom_bar(ls_pcie,epf->func_no,VBIOS_IB_ATU_IDX,epf_vga->vbios_dma_addr,VBIOS_BUF_SIZE);
+	dev_info(dev, "vbios_buf virt addr: %p, dma addr: %pad\n", epf_vga->vbios_buf, &epf_vga->vbios_dma_addr);
+
+	ret = ls_pcie_ep_set_rom_bar(ls_pcie,epf->func_no,epf_vga->vbios_dma_addr,VBIOS_BUF_SIZE);
+	if(ret)
+	{
+		dev_err(dev, "Failed to set rom bar,%d\n", ret);
+		return ret;
+	}
 
 	ret = request_firmware_into_buf(&epf_vga->vbios_fw,VBIOS_FIRMWARE_FILE_NAME,dev,epf_vga->vbios_buf,VBIOS_BUF_SIZE);
 	if(ret)
