@@ -36,14 +36,15 @@ static int pci_epf_xhci_bind(struct pci_epf *epf)
 	struct pci_epf_xhci *epf_xhci = epf_get_drvdata(epf);
 
 	int ret;
-    dev_info(&epf->dev, "pci_epf_xhci_bind called\n");
+    dev_info(dev, "pci_epf_xhci_bind called\n");
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, epf_xhci->id->name);
 	if(!res){
 		dev_err(dev, "Failed to get \"%s\" resource\n", epf_xhci->id->name);
 		return -ENODEV;
 	}
-
+	dev_info(dev, "\"%s\" resource start: 0x%llx, size: %llu\n", epf_xhci->id->name, res->start, resource_size(res));
+	
 	ret = pci_epc_write_header(epc, epf->func_no, epf->vfunc_no, header);
 	if (ret) {
 		dev_err(dev, "Configuration header write failed\n");
@@ -141,6 +142,7 @@ static int pci_epf_xhci_probe(struct pci_epf *epf,
 	struct pci_epf_xhci *epf_xhci;
 	struct device *dev = &epf->dev;
     dev_info(&epf->dev, "pci_epf_xhci_probe called\n");
+	dump_stack();
 	epf_xhci = devm_kzalloc(dev, sizeof(*epf_xhci), GFP_KERNEL);
 	if (!epf_xhci)
 		return -ENOMEM;
