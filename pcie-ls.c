@@ -147,13 +147,13 @@ static int ls_pcie_probe(struct platform_device *pdev)
             return ret;
         }
 
-        dev_info(dev,"pci->dbi_base=0x%p\n",ls_pcie->pci.dbi_base);
-        dev_info(dev,"pci->dbi_base2=0x%p\n",ls_pcie->pci.dbi_base2);
-        dev_info(dev,"pci->atu_base=0x%p\n",ls_pcie->pci.atu_base);
+        dev_info(dev,"pci->dbi_base=0x%px\n",ls_pcie->pci.dbi_base);
+        dev_info(dev,"pci->dbi_base2=0x%px\n",ls_pcie->pci.dbi_base2);
+        dev_info(dev,"pci->atu_base=0x%px\n",ls_pcie->pci.atu_base);
         dev_info(dev,"pci->atu_size=0x%lx\n",ls_pcie->pci.atu_size);
         dev_info(dev,"pci->atu_phys_addr=0x%llx\n",ls_pcie->pci.atu_phys_addr);
         dev_info(dev,"pci->dbi_phys_addr=0x%llx\n",ls_pcie->pci.dbi_phys_addr);
-        dev_info(dev,"pci->edma.reg_base=0x%p\n",ls_pcie->pci.edma.reg_base);
+        dev_info(dev,"pci->edma.reg_base=0x%px\n",ls_pcie->pci.edma.reg_base);
         
         dev_info(dev, "dw_pcie_ep_init_registers\n");
 
