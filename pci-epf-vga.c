@@ -83,6 +83,7 @@ static void pci_epf_vga_unbind(struct pci_epf *epf)
 	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[FRAME_BUFFER_BAR]);
 	release_firmware(epf_vga->vbios_fw);
 	ls_pcie_ep_clear_rom_bar(ls_pcie,epf->func_no);
+	memunmap(epf_vga->vbios_buf);
 }
 
 static struct reserved_mem *get_reserved_mem_by_name(struct device *dev,const char *name)
@@ -131,7 +132,7 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
 
 	epf_vga->vbios_dma_addr = rmem_vbios0->base;
 	epf_vga->vbios_buf_size = rmem_vbios0->size;
-	epf_vga->vbios_buf = devm_memremap(ls_pcie->pci.dev,epf_vga->vbios_dma_addr, epf_vga->vbios_buf_size,MEMREMAP_WC);
+	epf_vga->vbios_buf = memremap(epf_vga->vbios_dma_addr, epf_vga->vbios_buf_size,MEMREMAP_WC);
 	if(!epf_vga->vbios_buf)
 	{
 		dev_err(dev, "Failed to ioremap vbios buffer\n");
@@ -143,7 +144,7 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
 	if(ret)
 	{
 		dev_err(dev, "Failed to set rom bar,%d\n", ret);
-		return ret;
+		goto mem_unmap;
 	}
 
 	ret = request_firmware_into_buf(&epf_vga->vbios_fw,VBIOS_FIRMWARE_FILE_NAME,ls_pcie->pci.dev,epf_vga->vbios_buf,epf_vga->vbios_buf_size);
@@ -162,7 +163,7 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
 
 	ret = pci_epc_set_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[FRAME_BUFFER_BAR]);
     if (ret) {
-        dev_err(dev, "Failed to set BAR0\n");
+        dev_err(dev, "Failed to set BAR%d\n", FRAME_BUFFER_BAR);
 		goto release_fw;
     }
     return ret;
@@ -170,6 +171,8 @@ release_fw:
 	release_firmware(epf_vga->vbios_fw);
 clear_rom_bar:
 	ls_pcie_ep_clear_rom_bar(ls_pcie,epf->func_no);
+mem_unmap:
+	memunmap(epf_vga->vbios_buf);
 	return ret;
 }
 

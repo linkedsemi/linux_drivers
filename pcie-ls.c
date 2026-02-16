@@ -11,6 +11,8 @@ int ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,dma_addr_t vbios_addr
 	struct dw_pcie *pci = &pcie->pci;
     struct dw_pcie_ep *ep = &pci->ep;
 	u32 free_win = find_first_zero_bit(ep->ib_window_map, pci->num_ib_windows);
+    dev_info(pci->dev, "Set ROM BAR: func_no=%d, atu_win=%d, vbios_addr=0x%llx, size=0x%x\n", func_no, free_win, vbios_addr, size);
+
 	int ret = dw_pcie_prog_ep_inbound_atu(pci,func_no,free_win,PCIE_ATU_TYPE_MEM,vbios_addr,ATU_ROM_BAR_IDX);
     
     if (ret) {
@@ -22,8 +24,8 @@ int ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,dma_addr_t vbios_addr
 
     dw_pcie_dbi_ro_wr_en(pci);
 
-	dw_pcie_ep_writel_dbi2(&pci->ep, func_no, PCI_ROM_ADDRESS, lower_32_bits(size - 1));
 	dw_pcie_ep_writel_dbi(&pci->ep, func_no, PCI_ROM_ADDRESS, PCI_ROM_ADDRESS_ENABLE);
+	dw_pcie_ep_writel_dbi2(&pci->ep, func_no, PCI_ROM_ADDRESS, lower_32_bits(size - 1));
 
 	dw_pcie_dbi_ro_wr_dis(pci);
     return 0;
@@ -44,6 +46,7 @@ void ls_pcie_ep_clear_rom_bar(struct ls_pcie *pcie,u8 func_no)
 
     if(pcie->rom_bar_atu[func_no])
     {
+        dev_info(pci->dev, "Clear ROM BAR: func_no=%d, atu_win=%d\n", func_no, pcie->rom_bar_atu[func_no] - 1);
     	dw_pcie_disable_atu(pci, PCIE_ATU_REGION_DIR_IB, pcie->rom_bar_atu[func_no] - 1);
         clear_bit(pcie->rom_bar_atu[func_no] - 1, ep->ib_window_map);
         pcie->rom_bar_atu[func_no] = 0;
