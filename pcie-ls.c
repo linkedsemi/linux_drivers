@@ -23,9 +23,9 @@ int ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,dma_addr_t vbios_addr
 	set_bit(free_win, ep->ib_window_map);
 
     dw_pcie_dbi_ro_wr_en(pci);
-
-	dw_pcie_ep_writel_dbi(&pci->ep, func_no, PCI_ROM_ADDRESS, PCI_ROM_ADDRESS_ENABLE);
+	dw_pcie_ep_writel_dbi2(&pci->ep, func_no, PCI_ROM_ADDRESS, PCI_ROM_ADDRESS_ENABLE);
 	dw_pcie_ep_writel_dbi2(&pci->ep, func_no, PCI_ROM_ADDRESS, lower_32_bits(size - 1));
+	dw_pcie_ep_writel_dbi(&pci->ep, func_no, PCI_ROM_ADDRESS, PCI_ROM_ADDRESS_ENABLE);
 
 	dw_pcie_dbi_ro_wr_dis(pci);
     return 0;
