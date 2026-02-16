@@ -44,6 +44,7 @@ void ls_pcie_ep_clear_rom_bar(struct ls_pcie *pcie,u8 func_no)
 
     if(pcie->rom_bar_atu[func_no])
     {
+    	dw_pcie_disable_atu(pci, PCIE_ATU_REGION_DIR_IB, pcie->rom_bar_atu[func_no] - 1);
         clear_bit(pcie->rom_bar_atu[func_no] - 1, ep->ib_window_map);
         pcie->rom_bar_atu[func_no] = 0;
     }
