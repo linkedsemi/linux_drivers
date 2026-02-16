@@ -11,13 +11,12 @@
 #define VGA_VENDOR_ID 0x2222
 #define VGA_DEVICE_ID 0x1111
 #define FRAME_BUFFER_BAR BAR_2
-#define FRAME_BUFFER_SIZE (16*1024*1024)
 #define VBIOS_FIRMWARE_FILE_NAME "vbios_fw.bin"
-#define VBIOS_BUF_SIZE (1*1024*1024)
 struct pci_epf_vga{
 	struct pci_epf		*epf;
 	const struct firmware *vbios_fw;
-	dma_addr_t vbios_dma_addr;
+	phys_addr_t vbios_dma_addr;
+	phys_addr_t vbios_buf_size;
 	void *vbios_buf;
 };
 
@@ -81,24 +80,44 @@ static void pci_epf_vga_unbind(struct pci_epf *epf)
 	struct pci_epc *epc = epf->epc;
 	struct ls_pcie *ls_pcie = dev_get_drvdata(epc->dev.parent);
 	dev_info(&epf->dev, "pci_epf_vga_unbind called\n");
-	ls_pcie_ep_clear_rom_bar(ls_pcie,epf->func_no);
 	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[FRAME_BUFFER_BAR]);
-	pci_epf_free_space(epf, epf->bar[FRAME_BUFFER_BAR].addr, FRAME_BUFFER_BAR,PRIMARY_INTERFACE);
 	release_firmware(epf_vga->vbios_fw);
-	dma_free_coherent(&epf->dev,VBIOS_BUF_SIZE,epf_vga->vbios_buf,epf_vga->vbios_dma_addr);
+	ls_pcie_ep_clear_rom_bar(ls_pcie,epf->func_no);
+}
+
+static struct reserved_mem *get_reserved_mem_by_name(struct device *dev,const char *name)
+{
+	struct device_node *np = dev->of_node;
+	BUG_ON(!np);
+	int idx = of_property_match_string(np, "memory-region-names", name);
+	struct device_node *target = of_parse_phandle(np, "memory-region", idx);
+	struct reserved_mem *rmem = of_reserved_mem_lookup(target);
+	of_node_put(target);
+	return rmem;
 }
 
 static int pci_epf_vga_bind(struct pci_epf *epf)
 {
 	struct pci_epf_vga *epf_vga = epf_get_drvdata(epf);
-    size_t vga_fb_size = FRAME_BUFFER_SIZE;
 	struct pci_epc *epc = epf->epc;
 	const struct pci_epc_features *epc_features;
 	struct device *dev = &epf->dev;
 	struct pci_epf_header *header = epf->header;
 	struct ls_pcie *ls_pcie = dev_get_drvdata(epc->dev.parent);
+	struct reserved_mem *rmem_vbios0 = get_reserved_mem_by_name(ls_pcie->pci.dev,"vbios0");
+	struct reserved_mem *rmem_vga0 = get_reserved_mem_by_name(ls_pcie->pci.dev,"vga0");
 	int ret;
 	dev_info(&epf->dev, "pci_epf_vga_bind called\n");
+	if(!rmem_vbios0)
+	{
+		dev_err(dev, "Failed to get rmem_vbios0\n");
+		return -EINVAL;
+	}
+	if(!rmem_vga0)
+	{
+		dev_err(dev, "Failed to get rmem_vga0\n");
+		return -EINVAL;
+	}
 	ret = pci_epc_write_header(epc, epf->func_no, epf->vfunc_no, header);
 	if (ret) {
 		dev_err(dev, "Configuration header write failed\n");
@@ -110,57 +129,47 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
 		return -EOPNOTSUPP;
 	}
 
-	ret = of_reserved_mem_device_init(ls_pcie->pci.dev);
-	if (ret) {
-		dev_err(dev, "Failed to init vga reserved memory\n");
-		return ret;
-	}
-
-    epf_vga->vbios_buf = dma_alloc_coherent(ls_pcie->pci.dev,VBIOS_BUF_SIZE,&epf_vga->vbios_dma_addr, GFP_KERNEL);
+	epf_vga->vbios_dma_addr = rmem_vbios0->base;
+	epf_vga->vbios_buf_size = rmem_vbios0->size;
+	epf_vga->vbios_buf = devm_memremap(ls_pcie->pci.dev,epf_vga->vbios_dma_addr, epf_vga->vbios_buf_size,MEMREMAP_WC);
 	if(!epf_vga->vbios_buf)
 	{
-		dev_err(ls_pcie->pci.dev, "vbios dma buf alloc fail\n");
+		dev_err(dev, "Failed to ioremap vbios buffer\n");
 		return -ENOMEM;
 	}
-	dev_info(dev, "vbios_buf virt addr: %p, dma addr: %pad\n", epf_vga->vbios_buf, &epf_vga->vbios_dma_addr);
+	dev_info(&epf->dev, "vbios buffer: 0x%p, dma addr: 0x%llx,size: 0x%llx\n", epf_vga->vbios_buf,epf_vga->vbios_dma_addr,epf_vga->vbios_buf_size);
 
-	ret = ls_pcie_ep_set_rom_bar(ls_pcie,epf->func_no,epf_vga->vbios_dma_addr,VBIOS_BUF_SIZE);
+	ret = ls_pcie_ep_set_rom_bar(ls_pcie,epf->func_no,epf_vga->vbios_dma_addr,epf_vga->vbios_buf_size);
 	if(ret)
 	{
 		dev_err(dev, "Failed to set rom bar,%d\n", ret);
 		return ret;
 	}
 
-	ret = request_firmware_into_buf(&epf_vga->vbios_fw,VBIOS_FIRMWARE_FILE_NAME,dev,epf_vga->vbios_buf,VBIOS_BUF_SIZE);
+	ret = request_firmware_into_buf(&epf_vga->vbios_fw,VBIOS_FIRMWARE_FILE_NAME,ls_pcie->pci.dev,epf_vga->vbios_buf,epf_vga->vbios_buf_size);
 	if(ret)
 	{
         dev_err(dev, "Failed to load vbios firmware,%d\n", ret);
-		goto free_vbios_buf;
+		goto clear_rom_bar;
 	}
 
-	if(!pci_epf_alloc_space(epf, vga_fb_size, FRAME_BUFFER_BAR,
-				   epc_features, PRIMARY_INTERFACE))
-	{
-		ret = -ENOMEM;
-        dev_err(dev, "Failed to alloc bar space\n");
-		goto release_fw;
-	}
-
+	epf->bar[FRAME_BUFFER_BAR].phys_addr = rmem_vga0->base;
+	epf->bar[FRAME_BUFFER_BAR].size = rmem_vga0->size;
+	epf->bar[FRAME_BUFFER_BAR].addr = NULL;
+	epf->bar[FRAME_BUFFER_BAR].barno = FRAME_BUFFER_BAR;
+	epf->bar[FRAME_BUFFER_BAR].flags = PCI_BASE_ADDRESS_MEM_TYPE_32;
 	dev_info(dev, "fb_base addr: 0x%p, phys addr: 0x%llx\n", epf->bar[FRAME_BUFFER_BAR].addr,epf->bar[FRAME_BUFFER_BAR].phys_addr);
 
 	ret = pci_epc_set_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[FRAME_BUFFER_BAR]);
     if (ret) {
         dev_err(dev, "Failed to set BAR0\n");
-		goto free_epf_space;
+		goto release_fw;
     }
     return ret;
-
-free_epf_space:
-    pci_epf_free_space(epf, epf->bar[FRAME_BUFFER_BAR].addr, FRAME_BUFFER_BAR,PRIMARY_INTERFACE);
 release_fw:
 	release_firmware(epf_vga->vbios_fw);
-free_vbios_buf:
-	dma_free_coherent(ls_pcie->pci.dev,VBIOS_BUF_SIZE,epf_vga->vbios_buf,epf_vga->vbios_dma_addr);
+clear_rom_bar:
+	ls_pcie_ep_clear_rom_bar(ls_pcie,epf->func_no);
 	return ret;
 }
 
