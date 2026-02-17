@@ -10,7 +10,7 @@
 #include "pcie-ls.h"
 #define VGA_VENDOR_ID 0x2222
 #define VGA_DEVICE_ID 0x1111
-#define FRAME_BUFFER_BAR BAR_2
+#define FRAME_BUFFER_BAR BAR_0
 #define VBIOS_FIRMWARE_FILE_NAME "vbios_fw.bin"
 struct pci_epf_vga{
 	struct pci_epf		*epf;
