@@ -51,32 +51,27 @@ static int pci_epf_xhci_bind(struct pci_epf *epf)
 		return ret;
 	}  
 
-	epf->bar[BAR_0].size = resource_size(res);
-	epf->bar[BAR_0].barno = BAR_0;
-	epf->bar[BAR_0].flags |= PCI_BASE_ADDRESS_MEM_TYPE_32;
-	epf->bar[BAR_0].phys_addr = res->start;
-	epf->bar[BAR_0].addr = devm_ioremap_resource(&pdev->dev, res);
-	// #define BAR_0_SIZE 65536
-	// dma_addr_t phys_addr;
-	// void *vaddr = dmam_alloc_coherent(ls_pcie->pci.dev,BAR_0_SIZE,&phys_addr, GFP_KERNEL);
-	// epf->bar[BAR_0].phys_addr = phys_addr;
-	// epf->bar[BAR_0].addr = vaddr;
-	// epf->bar[BAR_0].size = BAR_0_SIZE;
-	// memset(vaddr, 0, BAR_0_SIZE);
-	if (IS_ERR(epf->bar[BAR_0].addr)) {
-		dev_err(dev, "Failed to ioremap xhci xhci memory\n");
-		return PTR_ERR(epf->bar[BAR_0].addr);
-	}
-
 	ret = pci_epc_set_msi(epc, epf->func_no, epf->vfunc_no, 1);
 	if (ret) {
 		dev_err(dev, "Failed to set MSI\n");
 		return ret;
 	}
 
+	epf->bar[BAR_0].size = resource_size(res);
+	epf->bar[BAR_0].barno = BAR_0;
+	epf->bar[BAR_0].flags |= PCI_BASE_ADDRESS_MEM_TYPE_32;
+	epf->bar[BAR_0].phys_addr = res->start;
+	epf->bar[BAR_0].addr = ioremap(res->start, resource_size(res));
+
+	if (IS_ERR(epf->bar[BAR_0].addr)) {
+		dev_err(dev, "Failed to ioremap xhci memory\n");
+		return PTR_ERR(epf->bar[BAR_0].addr);
+	}
+
 	ret = pci_epc_set_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[BAR_0]);
 	if (ret) {
 		dev_err(dev, "Failed to set xhci xhci BAR0\n");
+		iounmap(epf->bar[BAR_0].addr);
 		return ret;
 	}
   
@@ -88,6 +83,7 @@ static void pci_epf_xhci_unbind(struct pci_epf *epf)
 	struct pci_epc *epc = epf->epc;
     dev_info(&epf->dev, "pci_epf_xhci_unbind called\n");
 	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[BAR_0]);
+	iounmap(epf->bar[BAR_0].addr);
 }
 
 
