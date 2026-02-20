@@ -3,7 +3,8 @@
 struct ls_pcie_of_data {
     enum dw_pcie_device_mode mode;
 };
-
+#define NUM_DMA_WR_CHAN 8
+#define NUM_DMA_RD_CHAN 8
 #define ATU_ROM_BAR_IDX 6
 
 int ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,dma_addr_t vbios_addr,u32 size)
@@ -111,7 +112,7 @@ static int ls_pcie_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
     const struct ls_pcie_of_data *of_data = of_device_get_match_data(dev);
-    dev_info(dev, "ls pcie probe entry\n");
+    dev_info(dev, "ls pcie probe entry,platform_device %px\n",pdev);
     int ret = 0;
     if(!of_data){
 		dev_err(dev, "of_device_get_match_data fail\n");
@@ -140,7 +141,10 @@ static int ls_pcie_probe(struct platform_device *pdev)
     case DW_PCIE_EP_TYPE:
         ls_pcie->pci.ep.ops = &pcie_ep_ops;
         dev_info(dev, "dw_pcie_ep_init\n");
-
+        ls_pcie->pci.edma.nr_irqs = 1;
+        ls_pcie->pci.edma.ll_wr_cnt = NUM_DMA_WR_CHAN;
+        ls_pcie->pci.edma.ll_rd_cnt = NUM_DMA_RD_CHAN;
+        ls_pcie->pci.edma.mf = EDMA_MF_HDMA_NATIVE;
         ret = dw_pcie_ep_init(&ls_pcie->pci.ep);
         if(ret){
 			dev_err(dev, "dw_pcie_ep_init fail,%d\n",ret);
