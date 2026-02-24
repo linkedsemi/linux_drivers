@@ -6,6 +6,102 @@ struct ls_pcie_of_data {
 #define NUM_DMA_WR_CHAN 8
 #define NUM_DMA_RD_CHAN 8
 #define ATU_ROM_BAR_IDX 6
+const phys_addr_t msgd_tx_addr = 0xFFFFFFFFFFFF0000ULL; // Use the last 64KB of the 64-bit address space for MSGD
+
+static bool pcie_dma_write_chan_filter(struct dma_chan *chan, void *data)
+{
+    struct dma_slave_caps caps;
+    dma_get_slave_caps(chan, &caps);
+    return caps.directions == BIT(DMA_MEM_TO_DEV);
+}
+
+static bool pcie_dma_read_chan_filter(struct dma_chan *chan, void *data)
+{
+    struct dma_slave_caps caps;
+    dma_get_slave_caps(chan, &caps);
+    return caps.directions == BIT(DMA_DEV_TO_MEM);
+}
+
+struct dma_chan *ls_pcie_request_dma_chan(struct ls_pcie *priv, bool write)
+{
+    struct dma_device *dma = &priv->pci.edma.dw->dma;
+    return __dma_request_channel(&dma->cap_mask, write ? pcie_dma_write_chan_filter : pcie_dma_read_chan_filter,
+        priv, dma->dev->of_node);
+}
+EXPORT_SYMBOL(ls_pcie_request_dma_chan);
+
+void ls_pcie_dma_release_chan(struct dma_chan *chan)
+{
+    dmaengine_terminate_sync(chan);
+    dma_release_channel(chan);
+}
+EXPORT_SYMBOL(ls_pcie_dma_release_chan);
+
+int ls_pcie_dma_read_write(struct dma_chan *chan, phys_addr_t dst, phys_addr_t src, size_t len,
+        dma_async_tx_callback callback,void *callback_param,bool read)
+{
+    struct dma_device *dma = chan->device;
+    struct dma_slave_config config = {
+        .dst_addr = dst,
+        .src_addr = src,
+    };
+    int ret = dmaengine_slave_config(chan, &config);
+    if (ret) {
+        dev_err(dma->dev, "Failed to configure DMA channel\n");
+        return ret;
+    }
+    struct dma_async_tx_descriptor *tx = dmaengine_prep_slave_single(chan,read ? dst : src, len, read ? DMA_DEV_TO_MEM : DMA_MEM_TO_DEV, 0);
+    if (!tx) {
+        dev_err(dma->dev, "Failed to prepare DMA transaction\n");
+        return -EIO;
+    }
+    tx->callback = callback;
+    tx->callback_param = callback_param;
+    dma_cookie_t cookie = dmaengine_submit(tx);
+    if (dma_submit_error(cookie)) {
+        dev_err(dma->dev, "Failed to submit DMA transaction\n");
+        return -EIO;
+    }
+    dma_async_issue_pending(chan);
+    return 0;
+}
+EXPORT_SYMBOL(ls_pcie_dma_read_write);
+
+int ls_pcie_set_msgd_outbound_atu(struct ls_pcie *pcie)
+{
+    struct dw_pcie *pci = &pcie->pci;
+	u32 free_win = find_first_zero_bit(pci->ep.ob_window_map, pci->num_ob_windows);
+	int ret;
+    if (free_win >= pci->num_ob_windows) {
+		dev_err(pci->dev, "No free outbound window\n");
+		return -EINVAL;
+	}
+    dev_info(pci->dev, "Set outbound MSGD ATU: atu_win=%d\n", free_win);
+    struct dw_pcie_ob_atu_cfg atu = {
+        .index = free_win,
+        .type = PCIE_ATU_TYPE_MSG,
+        .code = 0x7f, // Use 0x7f as the message code for MSGD
+        .cpu_addr = msgd_tx_addr,
+        .size = pci->region_align, // Use region_align as the size for the MSGD ATU
+    };
+    ret = dw_pcie_prog_outbound_atu(pci,&atu);
+    if(ret)
+    {
+        dev_err(pci->dev, "Failed to program outbound ATU\n");
+        return ret;
+    }
+    set_bit(free_win, pci->ep.ob_window_map);
+	pci->ep.outbound_addr[free_win] = msgd_tx_addr;
+    return 0;
+}
+EXPORT_SYMBOL(ls_pcie_set_msgd_outbound_atu);
+
+void ls_pcie_clear_msgd_outbound_atu(struct ls_pcie *pcie)
+{
+    pci_epc_unmap_addr(pcie->pci.ep.epc, 0, 0, msgd_tx_addr);
+}
+EXPORT_SYMBOL(ls_pcie_clear_msgd_outbound_atu);
+
 
 int ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,dma_addr_t vbios_addr,u32 size)
 {
@@ -140,6 +236,7 @@ static int ls_pcie_probe(struct platform_device *pdev)
     break;
     case DW_PCIE_EP_TYPE:
         ls_pcie->pci.ep.ops = &pcie_ep_ops;
+        ls_pcie->pci.ep.page_size = SZ_64K;
         dev_info(dev, "dw_pcie_ep_init\n");
         ls_pcie->pci.edma.nr_irqs = 1;
         ls_pcie->pci.edma.ll_wr_cnt = NUM_DMA_WR_CHAN;
