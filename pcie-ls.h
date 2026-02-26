@@ -5,7 +5,7 @@
 #include <linux/compiler.h>
 #include <linux/delay.h>
 #include <linux/err.h>
-#include <linux/gpio/consumer.h>
+#include <linux/completion.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
@@ -17,18 +17,44 @@
 #include <linux/dmaengine.h>
 #include <linux/resource.h>
 #include <linux/types.h>
+#include <linux/of_reserved_mem.h>
 #include "pcie-designware.h"
 #include "dw-edma-core.h"
 
 #define LS_PCIE_MAX_FUNC 8
+
+enum cbuf_incr_type {
+    CBUF_INCR_0 = 0,
+    CBUF_INCR_4 = 1,
+    CBUF_INCR_8 = 2,
+    CBUF_INCR_16 = 3,
+    CBUF_INCR_32 = 4,
+    CBUF_INCR_64 = 5,
+    CBUF_INCR_128 = 6,
+    CBUF_INCR_256 = 7,
+    CBUF_INCR_512 = 8,
+    CBUF_INCR_1024 = 9,
+    CBUF_INCR_2048 = 10,
+    CBUF_INCR_4096 = 11,
+    CBUF_INCR_8192 = 12,
+};
+
+#define CBUF_INCR_SIZE(incr) (2U << (incr))
+
 struct ls_pcie {
     struct dw_pcie pci;
+    struct regmap *pipesys_cfg;
     u8 rom_bar_atu[LS_PCIE_MAX_FUNC];
+    u8 msgd_ib_atu;
 };
+extern const phys_addr_t msgd_tx_addr;
+struct reserved_mem *ls_get_reserved_mem_by_name(struct device *dev,const char *name);
 struct dma_chan *ls_pcie_request_dma_chan(struct ls_pcie *priv, bool write);
 void ls_pcie_dma_release_chan(struct dma_chan *chan);
 int ls_pcie_dma_read_write(struct dma_chan *chan, phys_addr_t dst, phys_addr_t src, size_t len,
-        dma_async_tx_callback callback,void *callback_param,bool read);
+        dma_async_tx_callback callback,void *callback_param,struct completion *completion_ptr,bool read);
+int ls_pcie_set_msgd_inbound_atu(struct ls_pcie *pcie,u8 cbuf_incr,u32 cbuf_size,u64 target_addr);
+void ls_pcie_clear_msgd_inbound_atu(struct ls_pcie *pcie);
 int ls_pcie_set_msgd_outbound_atu(struct ls_pcie *pcie);
 void ls_pcie_clear_msgd_outbound_atu(struct ls_pcie *pcie);
 int ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,dma_addr_t vbios_addr,u32 size);

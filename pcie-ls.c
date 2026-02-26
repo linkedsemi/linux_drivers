@@ -7,6 +7,20 @@ struct ls_pcie_of_data {
 #define NUM_DMA_RD_CHAN 8
 #define ATU_ROM_BAR_IDX 6
 const phys_addr_t msgd_tx_addr = 0xFFFFFFFFFFFF0000ULL; // Use the last 64KB of the 64-bit address space for MSGD
+EXPORT_SYMBOL(msgd_tx_addr);
+
+struct reserved_mem *ls_get_reserved_mem_by_name(struct device *dev,const char *name)
+{
+	struct device_node *np = dev->of_node;
+	BUG_ON(!np);
+	int idx = of_property_match_string(np, "memory-region-names", name);
+	struct device_node *target = of_parse_phandle(np, "memory-region", idx);
+	struct reserved_mem *rmem = of_reserved_mem_lookup(target);
+	of_node_put(target);
+	return rmem;
+}
+EXPORT_SYMBOL(ls_get_reserved_mem_by_name);
+
 
 static bool pcie_dma_write_chan_filter(struct dma_chan *chan, void *data)
 {
@@ -37,8 +51,13 @@ void ls_pcie_dma_release_chan(struct dma_chan *chan)
 }
 EXPORT_SYMBOL(ls_pcie_dma_release_chan);
 
+static void pcie_dma_complete(void *param)
+{
+    complete(param);
+}
+
 int ls_pcie_dma_read_write(struct dma_chan *chan, phys_addr_t dst, phys_addr_t src, size_t len,
-        dma_async_tx_callback callback,void *callback_param,bool read)
+        dma_async_tx_callback callback,void *callback_param,struct completion *completion_ptr,bool read)
 {
     struct dma_device *dma = chan->device;
     struct dma_slave_config config = {
@@ -55,17 +74,60 @@ int ls_pcie_dma_read_write(struct dma_chan *chan, phys_addr_t dst, phys_addr_t s
         dev_err(dma->dev, "Failed to prepare DMA transaction\n");
         return -EIO;
     }
-    tx->callback = callback;
-    tx->callback_param = callback_param;
+    if(completion_ptr)
+    {
+        init_completion(completion_ptr);
+        tx->callback = pcie_dma_complete;
+        tx->callback_param = completion_ptr;
+    }else
+    {
+        tx->callback = callback;
+        tx->callback_param = callback_param;
+    }
     dma_cookie_t cookie = dmaengine_submit(tx);
     if (dma_submit_error(cookie)) {
         dev_err(dma->dev, "Failed to submit DMA transaction\n");
         return -EIO;
     }
     dma_async_issue_pending(chan);
+    if(completion_ptr)
+    {
+        wait_for_completion(completion_ptr);
+    }
     return 0;
 }
 EXPORT_SYMBOL(ls_pcie_dma_read_write);
+
+#define PCIE_IN_ATU_SINGLE_ADDR_LOC_TRANS_EN BIT(23)
+#define PCIE_IN_ATU_MSG_TYPE_MATCH_EN	BIT(13)
+int ls_pcie_set_inbound_atu(struct dw_pcie *pci, int index, u32 ctrl1,u32 ctrl2,u64 base_addr,
+				u64 limit_addr, u64 target_addr,u8 cbuf_incr);
+int ls_pcie_set_msgd_inbound_atu(struct ls_pcie *pcie,u8 cbuf_incr,u32 cbuf_size,u64 target_addr)
+{
+    struct dw_pcie *pci = &pcie->pci;
+    pcie->msgd_ib_atu = find_first_zero_bit(pci->ep.ib_window_map, pci->num_ib_windows);
+    dev_info(pci->dev, "Set inbound MSGD ATU: atu_win=%d, target_addr=0x%llx\n", pcie->msgd_ib_atu, target_addr);
+    u64 limit_addr = lower_32_bits(target_addr) + cbuf_size - 1;
+    int ret = ls_pcie_set_inbound_atu(pci,pcie->msgd_ib_atu,PCIE_ATU_TYPE_MSG,
+        PCIE_IN_ATU_SINGLE_ADDR_LOC_TRANS_EN | PCIE_IN_ATU_MSG_TYPE_MATCH_EN,0,
+        limit_addr,target_addr,cbuf_incr);
+    if (ret) {
+        dev_err(pci->dev, "Failed to program inbound ATU\n");
+        return ret;
+    }
+    set_bit(pcie->msgd_ib_atu, pci->ep.ib_window_map);
+    return 0;
+}
+EXPORT_SYMBOL(ls_pcie_set_msgd_inbound_atu);
+
+void ls_pcie_clear_msgd_inbound_atu(struct ls_pcie *pcie)
+{
+    struct dw_pcie *pci = &pcie->pci;
+    dw_pcie_disable_atu(pci, PCIE_ATU_REGION_DIR_IB, pcie->msgd_ib_atu);
+    clear_bit(pcie->msgd_ib_atu, pci->ep.ib_window_map);
+}
+EXPORT_SYMBOL(ls_pcie_clear_msgd_inbound_atu);
+
 
 int ls_pcie_set_msgd_outbound_atu(struct ls_pcie *pcie)
 {
@@ -177,8 +239,6 @@ static int ls_pcie_ep_raise_irq(struct dw_pcie_ep *ep, u8 func_no,
 		return dw_pcie_ep_raise_intx_irq(ep, func_no);
 	case PCI_IRQ_MSI:
 		return dw_pcie_ep_raise_msi_irq(ep, func_no, interrupt_num);
-	case PCI_IRQ_MSIX:
-		return dw_pcie_ep_raise_msix_irq(ep, func_no, interrupt_num);
 	default:
 		dev_err(pci->dev, "UNKNOWN IRQ type\n");
 	}
@@ -219,6 +279,11 @@ static int ls_pcie_probe(struct platform_device *pdev)
     if(!ls_pcie){
 		dev_err(dev, "ls pcie devm_kzalloc fail\n");
         return -ENOMEM;
+    }
+    ls_pcie->pipesys_cfg = syscon_regmap_lookup_by_phandle(dev->of_node, "pipesys-cfg");
+    if (IS_ERR(ls_pcie->pipesys_cfg)) {
+        dev_err(dev, "Failed to get pipesys syscon regmap\n");
+        return PTR_ERR(ls_pcie->pipesys_cfg);
     }
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
     if(ret)

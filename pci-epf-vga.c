@@ -6,7 +6,6 @@
 #include <linux/pci-epc.h>
 #include <linux/pci-epf.h>
 #include <linux/pci_regs.h>
-#include <linux/of_reserved_mem.h>
 #include "pcie-ls.h"
 #define VGA_VENDOR_ID 0x2222
 #define VGA_DEVICE_ID 0x1111
@@ -86,17 +85,6 @@ static void pci_epf_vga_unbind(struct pci_epf *epf)
 	memunmap(epf_vga->vbios_buf);
 }
 
-static struct reserved_mem *get_reserved_mem_by_name(struct device *dev,const char *name)
-{
-	struct device_node *np = dev->of_node;
-	BUG_ON(!np);
-	int idx = of_property_match_string(np, "memory-region-names", name);
-	struct device_node *target = of_parse_phandle(np, "memory-region", idx);
-	struct reserved_mem *rmem = of_reserved_mem_lookup(target);
-	of_node_put(target);
-	return rmem;
-}
-
 static int pci_epf_vga_bind(struct pci_epf *epf)
 {
 	struct pci_epf_vga *epf_vga = epf_get_drvdata(epf);
@@ -105,8 +93,8 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
 	struct device *dev = &epf->dev;
 	struct pci_epf_header *header = epf->header;
 	struct ls_pcie *ls_pcie = dev_get_drvdata(epc->dev.parent);
-	struct reserved_mem *rmem_vbios0 = get_reserved_mem_by_name(ls_pcie->pci.dev,"vbios0");
-	struct reserved_mem *rmem_vga0 = get_reserved_mem_by_name(ls_pcie->pci.dev,"vga0");
+	struct reserved_mem *rmem_vbios0 = ls_get_reserved_mem_by_name(ls_pcie->pci.dev,"vbios0");
+	struct reserved_mem *rmem_vga0 = ls_get_reserved_mem_by_name(ls_pcie->pci.dev,"vga0");
 	int ret;
 	dev_info(&epf->dev, "pci_epf_vga_bind called\n");
 	if(!rmem_vbios0)

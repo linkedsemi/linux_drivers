@@ -5,6 +5,9 @@
 		},
 		{
 			"path": "../z7p"
+		},
+		{
+			"path": "/mnt/nfs_share/ext_sources/linux-xlnx"
 		}
 	],
 	"settings": {
