@@ -41,6 +41,23 @@
 #define PCIE_VDM_HDR_SIZE_DW (PCIE_VDM_HDR_SIZE / 4)
 #define PCIE_MCTP_MIN_PACKET_SIZE (PCIE_VDM_HDR_SIZE + 4)
 
+#define MCTP_EID_INFO_MAX 256
+
+enum mctp_address_type {
+	MCTP_GENERIC_ADDR_FORMAT = 0,
+	MCTP_EXTENDED_ADDR_FORMAT = 1
+};
+
+union mctp_eid_data_info {
+	struct aspeed_mctp_eid_info eid_info;
+	struct aspeed_mctp_eid_ext_info eid_ext_info;
+};
+
+struct ls_mctp_endpoint {
+	struct list_head link;
+	union mctp_eid_data_info data;
+};
+
 struct mctp_pcie_payload {
 	u32 payload[PCIE_VDM_DATA_SIZE_DW];
 };
@@ -83,11 +100,13 @@ struct ls_pcie_mctp {
     struct list_head tx_q;
     struct list_head rx_packet_free_list;
 	spinlock_t clients_lock;
+    u32 bdf_reg_offset;
     u32 tx_reg_offset;
     u32 rx_buffer_size;
     u32 rx_reg_offset;
     u16 rx_ring_count;
     u16 rx_idx;
+    u8 own_eid;
 };
 
 static int ls_pcie_mctp_open(struct inode *inode, struct file *file)
@@ -204,10 +223,200 @@ free_tx_packet:
     return ret;
 }
 
+static int ls_mctp_filter_eid(struct ls_pcie_mctp *priv, void __user *userbuf)
+{
+    return -ENOTSUPP;
+}
+
+static u16 _get_bdf(struct ls_pcie_mctp *priv)
+{
+    struct ls_pcie *pcie = priv->pcie;
+    u32 val[2];
+    int err = regmap_read(pcie->pipesys_cfg,priv->bdf_reg_offset,&val[0]);
+    BUG_ON(err);
+    err = regmap_read(pcie->pipesys_cfg,priv->bdf_reg_offset + 8,&val[1]);
+    BUG_ON(err);
+    return ((val[0] & 0xff)<<8)|((val[1] & 0x1f)<<3);
+}
+
+static int ls_mctp_get_bdf(struct ls_pcie_mctp *priv, void __user *userbuf)
+{
+	struct aspeed_mctp_get_bdf bdf = { _get_bdf(priv) };
+
+	if (copy_to_user(userbuf, &bdf, sizeof(bdf))) {
+		dev_err(priv->dev, "copy to user failed\n");
+		return -EFAULT;
+	}
+	return 0;
+}
+
+static int ls_mctp_get_medium_id(struct ls_pcie_mctp *priv, void __user *userbuf)
+{
+	struct aspeed_mctp_get_medium_id id = { 0x09 }; /* PCIe revision 2.0 */
+
+	if (copy_to_user(userbuf, &id, sizeof(id))) {
+		dev_err(priv->dev, "copy to user failed\n");
+		return -EFAULT;
+	}
+	return 0;
+}
+
+static int ls_mctp_get_mtu(struct ls_pcie_mctp *priv, void __user *userbuf)
+{
+	struct aspeed_mctp_get_mtu id = { LS_PCIE_MCTP_MTU };
+
+	if (copy_to_user(userbuf, &id, sizeof(id))) {
+		dev_err(priv->dev, "copy to user failed\n");
+		return -EFAULT;
+	}
+	return 0;
+}
+
+static int ls_mctp_register_default_handler(struct ls_pcie_mctp_client *client)
+{
+	struct ls_pcie_mctp *priv = client->priv;
+	int ret = 0;
+    unsigned long flags;
+	spin_lock_irqsave(&priv->clients_lock, flags);
+
+	if (!priv->default_client)
+		priv->default_client = client;
+	else if (priv->default_client != client)
+		ret = -EBUSY;
+
+	spin_unlock_irqrestore(&priv->clients_lock, flags);
+
+	return ret;
+}
+
+static int ls_mctp_register_type_handler(struct ls_pcie_mctp_client *client,
+				  void __user *userbuf)
+{
+	struct ls_pcie_mctp *priv = client->priv;
+	struct aspeed_mctp_type_handler_ioctl handler;
+
+	if (copy_from_user(&handler, userbuf, sizeof(handler))) {
+		dev_err(priv->dev, "copy from user failed\n");
+		return -EFAULT;
+	}
+
+    if(client->type_valid)
+    {
+        return -EBUSY;
+    }
+
+    client->type = handler;
+    client->type_valid = true;
+	return 0;
+}
+
+static int ls_mctp_unregister_type_handler(struct ls_pcie_mctp_client *client,
+				    void __user *userbuf)
+{
+	struct ls_pcie_mctp *priv = client->priv;
+	struct aspeed_mctp_type_handler_ioctl handler;
+
+	if (copy_from_user(&handler, userbuf, sizeof(handler))) {
+		dev_err(priv->dev, "copy from user failed\n");
+		return -EFAULT;
+	}
+    if(!client->type_valid)
+    {
+        return -EINVAL;
+    }
+    if (client->type.mctp_type != handler.mctp_type ||
+        client->type.pci_vendor_id != handler.pci_vendor_id ||
+        client->type.vendor_type != handler.vendor_type ||
+        client->type.vendor_type_mask != handler.vendor_type_mask) {
+        return -EINVAL;
+    }
+    client->type_valid = false;
+	return 0;
+}
+
+static int ls_mctp_get_eid_info(struct ls_pcie_mctp *priv, void __user *userbuf,
+			 enum mctp_address_type addr_format)
+{
+    return -ENOTSUPP;
+}
+
+static int ls_mctp_set_eid_info(struct ls_pcie_mctp *priv, void __user *userbuf,
+			 enum mctp_address_type addr_format)
+{
+    return -ENOTSUPP;
+}
+
+static int ls_mctp_set_own_eid(struct ls_pcie_mctp *priv, void __user *userbuf)
+{
+	struct aspeed_mctp_set_own_eid data;
+
+	if (copy_from_user(&data, userbuf, sizeof(data))) {
+		dev_err(priv->dev, "copy from user failed\n");
+		return -EFAULT;
+	}
+	priv->own_eid = data.eid;
+	return 0;
+}
 
 static long ls_pcie_mctp_ioctl(struct file *file,unsigned int cmd,unsigned long arg)
 {
+    struct ls_pcie_mctp_client *client = file->private_data;
+    struct ls_pcie_mctp *priv = client->priv;
+    void __user *userbuf = (void __user *)arg;
+    int ret;
+	switch (cmd) {
+	case ASPEED_MCTP_IOCTL_FILTER_EID:
+		ret = ls_mctp_filter_eid(priv, userbuf);
+	break;
 
+	case ASPEED_MCTP_IOCTL_GET_BDF:
+		ret = ls_mctp_get_bdf(priv, userbuf);
+	break;
+
+	case ASPEED_MCTP_IOCTL_GET_MEDIUM_ID:
+		ret = ls_mctp_get_medium_id(priv, userbuf);
+	break;
+
+	case ASPEED_MCTP_IOCTL_GET_MTU:
+		ret = ls_mctp_get_mtu(priv, userbuf);
+	break;
+
+	case ASPEED_MCTP_IOCTL_REGISTER_DEFAULT_HANDLER:
+		ret = ls_mctp_register_default_handler(client);
+	break;
+
+	case ASPEED_MCTP_IOCTL_REGISTER_TYPE_HANDLER:
+		ret = ls_mctp_register_type_handler(client, userbuf);
+	break;
+
+	case ASPEED_MCTP_IOCTL_UNREGISTER_TYPE_HANDLER:
+		ret = ls_mctp_unregister_type_handler(client, userbuf);
+	break;
+
+	case ASPEED_MCTP_IOCTL_GET_EID_INFO:
+		ret = ls_mctp_get_eid_info(priv, userbuf, MCTP_GENERIC_ADDR_FORMAT);
+	break;
+
+	case ASPEED_MCTP_IOCTL_GET_EID_EXT_INFO:
+		ret = ls_mctp_get_eid_info(priv, userbuf, MCTP_EXTENDED_ADDR_FORMAT);
+	break;
+
+	case ASPEED_MCTP_IOCTL_SET_EID_INFO:
+		ret = ls_mctp_set_eid_info(priv, userbuf, MCTP_GENERIC_ADDR_FORMAT);
+	break;
+
+	case ASPEED_MCTP_IOCTL_SET_EID_EXT_INFO:
+		ret = ls_mctp_set_eid_info(priv, userbuf, MCTP_EXTENDED_ADDR_FORMAT);
+	break;
+
+	case ASPEED_MCTP_IOCTL_SET_OWN_EID:
+		ret = ls_mctp_set_own_eid(priv, userbuf);
+	break;
+
+	default:
+		dev_err(priv->dev, "Command not found\n");
+		ret = -ENOTTY;
+	}
     return 0;
 }
 
@@ -348,6 +557,7 @@ static int ls_pcie_mctp_probe(struct platform_device *pdev)
 	struct ls_pcie_mctp *priv;
     struct resource *rx_res;
     struct resource *tx_res;
+    struct resource *bdf_res;
 	int ret,irq;
 	struct device_node *parent = of_get_parent(pdev->dev.of_node);
     if (!parent) {
@@ -382,6 +592,12 @@ static int ls_pcie_mctp_probe(struct platform_device *pdev)
         return -ENODEV;
     }
 
+    bdf_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "bdf");
+    if (!bdf_res) {
+        dev_err(&pdev->dev, "Failed to get BDF resource\n");
+        return -ENODEV;
+    }
+    priv->bdf_reg_offset = bdf_res->start;
 	irq = platform_get_irq(pdev, 0);
     if(irq<0) {
 		dev_err(&pdev->dev, "cannot get irq\n");
