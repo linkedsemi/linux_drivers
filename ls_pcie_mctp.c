@@ -123,6 +123,7 @@ static int ls_pcie_mctp_open(struct inode *inode, struct file *file)
     client->priv = priv;
     INIT_LIST_HEAD(&client->head);
     INIT_LIST_HEAD(&client->rx_q);
+    init_waitqueue_head(&client->wait_queue);
 
    	spin_lock_irqsave(&priv->clients_lock, flags);
     list_add_tail(&client->head, &priv->clients);
