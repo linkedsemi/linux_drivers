@@ -96,7 +96,7 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
 	struct reserved_mem *rmem_vbios0 = ls_get_reserved_mem_by_name(ls_pcie->pci.dev,"vbios0");
 	struct reserved_mem *rmem_vga0 = ls_get_reserved_mem_by_name(ls_pcie->pci.dev,"vga0");
 	int ret;
-	dev_info(&epf->dev, "pci_epf_vga_bind called\n");
+	dev_info(&epf->dev, "pci_epf_vga_bind called, func_no: %d\n", epf->func_no);
 	if(!rmem_vbios0)
 	{
 		dev_err(dev, "Failed to get rmem_vbios0\n");

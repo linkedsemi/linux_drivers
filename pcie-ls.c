@@ -3,6 +3,7 @@
 struct ls_pcie_of_data {
     enum dw_pcie_device_mode mode;
 };
+#define EP_FUNC_REG_OFFSET 0x10000
 #define NUM_DMA_WR_CHAN 8
 #define NUM_DMA_RD_CHAN 8
 #define ATU_ROM_BAR_IDX 6
@@ -258,10 +259,16 @@ ls_pcie_ep_get_features(struct dw_pcie_ep *ep)
     return &ls_pcie_epc_features;
 }
 
+static unsigned int ls_pcie_ep_get_dbi_offset(struct dw_pcie_ep *ep, u8 func_no)
+{
+	return EP_FUNC_REG_OFFSET * func_no;
+}
+
 static const struct dw_pcie_ep_ops pcie_ep_ops = {
 	.init = ls_pcie_ep_init,
 	.raise_irq = ls_pcie_ep_raise_irq,
 	.get_features = ls_pcie_ep_get_features,
+	.get_dbi_offset = ls_pcie_ep_get_dbi_offset,
 };
 
 static int ls_pcie_probe(struct platform_device *pdev)

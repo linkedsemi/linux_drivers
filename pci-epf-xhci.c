@@ -43,7 +43,8 @@ static int pci_epf_xhci_bind(struct pci_epf *epf)
 		dev_err(dev, "Failed to get \"%s\" resource\n", epf_xhci->id->name);
 		return -ENODEV;
 	}
-	dev_info(dev, "\"%s\" resource start: 0x%llx, size: %llu\n", epf_xhci->id->name, res->start, resource_size(res));
+	dev_info(dev, "\"%s\" resource start: 0x%llx, size: %llu,func_no: %d\n", 
+		epf_xhci->id->name, res->start, resource_size(res), epf->func_no);
 	
 	ret = pci_epc_write_header(epc, epf->func_no, epf->vfunc_no, header);
 	if (ret) {
