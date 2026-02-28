@@ -60,7 +60,7 @@ static int pci_epf_xhci_bind(struct pci_epf *epf)
 
 	epf->bar[BAR_0].size = resource_size(res);
 	epf->bar[BAR_0].barno = BAR_0;
-	epf->bar[BAR_0].flags |= PCI_BASE_ADDRESS_MEM_TYPE_32;
+	epf->bar[BAR_0].flags |= PCI_BASE_ADDRESS_MEM_TYPE_64;
 	epf->bar[BAR_0].phys_addr = res->start;
 	epf->bar[BAR_0].addr = ioremap(res->start, resource_size(res));
 
