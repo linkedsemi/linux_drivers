@@ -139,7 +139,7 @@ static int pci_epf_xhci_probe(struct pci_epf *epf,
 	struct pci_epf_xhci *epf_xhci;
 	struct device *dev = &epf->dev;
     dev_info(&epf->dev, "pci_epf_xhci_probe called\n");
-	dump_stack();
+	// dump_stack();
 	epf_xhci = devm_kzalloc(dev, sizeof(*epf_xhci), GFP_KERNEL);
 	if (!epf_xhci)
 		return -ENOMEM;
