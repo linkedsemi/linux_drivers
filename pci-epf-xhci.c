@@ -75,7 +75,22 @@ static int pci_epf_xhci_bind(struct pci_epf *epf)
 		// iounmap(epf->bar[BAR_0].addr);
 		return ret;
 	}
-  
+	
+	if(strcmp(epf_xhci->id->name, "xhci_hc") == 0){
+		struct dw_pcie_ob_atu_cfg atu_cfg = {
+			.func_no = epf->func_no,
+			.type = PCIE_ATU_TYPE_MEM,
+			.cpu_addr = 0x8000000000000000ULL,
+			.pci_addr = 0x0,
+			.size = ls_pcie->pci.region_limit,
+		};
+		ret = ls_pcie_set_outbound_atu(ls_pcie, &atu_cfg);
+		if(ret) {
+			dev_err(dev, "Failed to set outbound ATU for xhci_hc\n");
+			pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[BAR_0]);
+			return ret;
+		}
+	}
 	return 0;
 }
 

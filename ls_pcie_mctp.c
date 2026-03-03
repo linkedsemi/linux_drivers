@@ -42,6 +42,7 @@
 #define PCIE_MCTP_MIN_PACKET_SIZE (PCIE_VDM_HDR_SIZE + 4)
 
 #define MCTP_EID_INFO_MAX 256
+const phys_addr_t msgd_tx_addr = 0xFFFFFFFFFFFF0000ULL; // Use the last 64KB of the 64-bit address space for MSGD
 
 enum mctp_address_type {
 	MCTP_GENERIC_ADDR_FORMAT = 0,
@@ -441,7 +442,7 @@ static void ls_pcie_mctp_remove(struct platform_device *pdev)
     kthread_stop(priv->tx_thread);
     misc_deregister(&priv->mctp_miscdev);
     ls_pcie_dma_release_chan(priv->dma_write_chan);
-    ls_pcie_clear_msgd_outbound_atu(priv->pcie);
+    ls_pcie_clear_outbound_atu(priv->pcie, msgd_tx_addr);
     ls_pcie_clear_msgd_inbound_atu(priv->pcie);
     dma_unmap_single(pcie->pci.dev, priv->rx_dma_handle, priv->rx_buffer_size, DMA_FROM_DEVICE);
 }
@@ -650,7 +651,14 @@ static int ls_pcie_mctp_probe(struct platform_device *pdev)
         goto dma_ummap;
     }
 
-    ret = ls_pcie_set_msgd_outbound_atu(pcie);
+    struct dw_pcie_ob_atu_cfg atu = {
+        .type = PCIE_ATU_TYPE_MSG,
+        .code = 0x7f, // Use 0x7f as the message code for MSGD
+        .cpu_addr = msgd_tx_addr,
+        .size = pcie->pci.region_align, // Use region_align as the size for the MSGD ATU
+    };
+
+    ret = ls_pcie_set_outbound_atu(pcie, &atu);
     if (ret) {
         dev_err(&pdev->dev, "Failed to set MSGD outbound ATU\n");
         goto clear_ib_atu;
@@ -693,7 +701,7 @@ unregister_miscdev:
 release_dma_chan:
     ls_pcie_dma_release_chan(priv->dma_write_chan);
 clear_ob_atu:
-    ls_pcie_clear_msgd_outbound_atu(pcie);
+    ls_pcie_clear_outbound_atu(pcie, msgd_tx_addr);
 clear_ib_atu:
     ls_pcie_clear_msgd_inbound_atu(pcie);
 dma_ummap:

@@ -47,7 +47,6 @@ struct ls_pcie {
     u8 rom_bar_atu[LS_PCIE_MAX_FUNC];
     u8 msgd_ib_atu;
 };
-extern const phys_addr_t msgd_tx_addr;
 struct reserved_mem *ls_get_reserved_mem_by_name(struct device *dev,const char *name);
 struct dma_chan *ls_pcie_request_dma_chan(struct ls_pcie *priv, bool write);
 void ls_pcie_dma_release_chan(struct dma_chan *chan);
@@ -55,8 +54,8 @@ int ls_pcie_dma_read_write(struct dma_chan *chan, phys_addr_t dst, phys_addr_t s
         dma_async_tx_callback callback,void *callback_param,struct completion *completion_ptr,bool read);
 int ls_pcie_set_msgd_inbound_atu(struct ls_pcie *pcie,u8 cbuf_incr,u32 cbuf_size,u64 target_addr);
 void ls_pcie_clear_msgd_inbound_atu(struct ls_pcie *pcie);
-int ls_pcie_set_msgd_outbound_atu(struct ls_pcie *pcie);
-void ls_pcie_clear_msgd_outbound_atu(struct ls_pcie *pcie);
+int ls_pcie_set_outbound_atu(struct ls_pcie *pcie,struct dw_pcie_ob_atu_cfg *atu_cfg);
+void ls_pcie_clear_outbound_atu(struct ls_pcie *pcie,u64 cpu_addr);
 int ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,dma_addr_t vbios_addr,u32 size);
 void ls_pcie_ep_clear_rom_bar(struct ls_pcie *pcie,u8 func_no);
 

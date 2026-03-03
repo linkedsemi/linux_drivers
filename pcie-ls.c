@@ -7,8 +7,6 @@ struct ls_pcie_of_data {
 #define NUM_DMA_WR_CHAN 8
 #define NUM_DMA_RD_CHAN 8
 #define ATU_ROM_BAR_IDX 6
-const phys_addr_t msgd_tx_addr = 0xFFFFFFFFFFFF0000ULL; // Use the last 64KB of the 64-bit address space for MSGD
-EXPORT_SYMBOL(msgd_tx_addr);
 
 struct reserved_mem *ls_get_reserved_mem_by_name(struct device *dev,const char *name)
 {
@@ -130,7 +128,7 @@ void ls_pcie_clear_msgd_inbound_atu(struct ls_pcie *pcie)
 EXPORT_SYMBOL(ls_pcie_clear_msgd_inbound_atu);
 
 
-int ls_pcie_set_msgd_outbound_atu(struct ls_pcie *pcie)
+int ls_pcie_set_outbound_atu(struct ls_pcie *pcie,struct dw_pcie_ob_atu_cfg *atu_cfg)
 {
     struct dw_pcie *pci = &pcie->pci;
 	u32 free_win = find_first_zero_bit(pci->ep.ob_window_map, pci->num_ob_windows);
@@ -140,30 +138,24 @@ int ls_pcie_set_msgd_outbound_atu(struct ls_pcie *pcie)
 		return -EINVAL;
 	}
     dev_info(pci->dev, "Set outbound MSGD ATU: atu_win=%d\n", free_win);
-    struct dw_pcie_ob_atu_cfg atu = {
-        .index = free_win,
-        .type = PCIE_ATU_TYPE_MSG,
-        .code = 0x7f, // Use 0x7f as the message code for MSGD
-        .cpu_addr = msgd_tx_addr,
-        .size = pci->region_align, // Use region_align as the size for the MSGD ATU
-    };
-    ret = dw_pcie_prog_outbound_atu(pci,&atu);
+    atu_cfg->index = free_win;
+    ret = dw_pcie_prog_outbound_atu(pci,atu_cfg);
     if(ret)
     {
         dev_err(pci->dev, "Failed to program outbound ATU\n");
         return ret;
     }
     set_bit(free_win, pci->ep.ob_window_map);
-	pci->ep.outbound_addr[free_win] = msgd_tx_addr;
+	pci->ep.outbound_addr[free_win] = atu_cfg->cpu_addr;
     return 0;
 }
-EXPORT_SYMBOL(ls_pcie_set_msgd_outbound_atu);
+EXPORT_SYMBOL(ls_pcie_set_outbound_atu);
 
-void ls_pcie_clear_msgd_outbound_atu(struct ls_pcie *pcie)
+void ls_pcie_clear_outbound_atu(struct ls_pcie *pcie,u64 cpu_addr)
 {
-    pci_epc_unmap_addr(pcie->pci.ep.epc, 0, 0, msgd_tx_addr);
+    pci_epc_unmap_addr(pcie->pci.ep.epc, 0, 0, cpu_addr);
 }
-EXPORT_SYMBOL(ls_pcie_clear_msgd_outbound_atu);
+EXPORT_SYMBOL(ls_pcie_clear_outbound_atu);
 
 
 int ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,dma_addr_t vbios_addr,u32 size)
