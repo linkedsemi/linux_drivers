@@ -147,7 +147,7 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
 	epf->bar[FRAME_BUFFER_BAR].addr = NULL;
 	epf->bar[FRAME_BUFFER_BAR].barno = FRAME_BUFFER_BAR;
 	epf->bar[FRAME_BUFFER_BAR].flags = PCI_BASE_ADDRESS_MEM_TYPE_32;
-	dev_info(dev, "fb_base addr: 0x%px, phys addr: 0x%llx\n", epf->bar[FRAME_BUFFER_BAR].addr,epf->bar[FRAME_BUFFER_BAR].phys_addr);
+	dev_info(dev, "fb_base phys addr: 0x%llx,size: 0x%lx\n", epf->bar[FRAME_BUFFER_BAR].phys_addr,epf->bar[FRAME_BUFFER_BAR].size);
 
 	ret = pci_epc_set_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[FRAME_BUFFER_BAR]);
     if (ret) {

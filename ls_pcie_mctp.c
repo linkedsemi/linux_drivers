@@ -469,6 +469,12 @@ static struct ls_pcie_mctp_client *find_rx_client(struct ls_pcie_mctp *priv, str
     return priv->default_client;
 }
 
+static void print_rx_pkt(struct device *dev, struct mctp_pcie_rx_packet *rx_pkt)
+{
+    dev_info(dev, "Received MCTP packet: HDR[0]=0x%x, HDR[1]=0x%x, Payload[0]=0x%x\n",
+        rx_pkt->hdr[0], rx_pkt->hdr[1], rx_pkt->payload[0]);
+}
+
 static irqreturn_t ls_pcie_mctp_irq(int irq, void *arg)
 {
     struct ls_pcie_mctp *priv = arg;
@@ -484,6 +490,7 @@ static irqreturn_t ls_pcie_mctp_irq(int irq, void *arg)
         {
             break;
         }
+        dev_info(priv->dev, "MCTP IRQ: int_stat=0x%x\n", int_stat);
         ret = IRQ_HANDLED;
         if(int_stat & MCTP_RX_FIFO_WARN_LEVEL_INT_MASK){
             u8 fifo_lvl = int_stat & MCTP_RX_FIFO_LEVEL_MASK;
@@ -504,6 +511,7 @@ static irqreturn_t ls_pcie_mctp_irq(int irq, void *arg)
                 memcpy(&rx_pkt->hdr[2], priv->rx_circular_buffer + priv->rx_idx*CBUF_INCR_SIZE(RX_CBUF_INCR), length);
                 priv->rx_idx = (priv->rx_idx + 1) % priv->rx_ring_count;
                 struct ls_pcie_mctp_client *client;
+                print_rx_pkt(priv->dev, rx_pkt);
                 client = find_rx_client(priv, rx_pkt);
                 if(client)
                 {
@@ -539,8 +547,10 @@ static int tx_thread_func(void *param)
     struct device *pcie_dev = pcie->pci.dev;
     unsigned long flags;
     init_waitqueue_head(&priv->tx_thread_wait_queue);
+    dev_info(priv->dev, "MCTP TX thread started\n");
     while(!kthread_should_stop()){
         wait_event_interruptible(priv->tx_thread_wait_queue, tx_trigger_condition(priv));
+        dev_info(priv->dev, "MCTP TX thread woke up\n");
         if(tx_trigger_condition(priv)) {
             struct mctp_pcie_tx_packet *cur_tx = list_first_entry(&priv->tx_q, struct mctp_pcie_tx_packet, head);
         	spin_lock_irqsave(&priv->clients_lock, flags);
@@ -581,16 +591,16 @@ static int ls_pcie_mctp_probe(struct platform_device *pdev)
         dev_err(&pdev->dev, "Failed to allocate memory for ls_pcie_mctp\n");
 		return -ENOMEM;
 	}
-
+	
 	rx_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "rx");
     if (!rx_res) {
-        dev_err(&pdev->dev, "Failed to get memory resource\n");
+        dev_err(&pdev->dev, "Failed to get rx memory resource\n");
         return -ENODEV;
     }
 
     tx_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "tx");
     if (!tx_res) {
-        dev_err(&pdev->dev, "Failed to get memory resource\n");
+        dev_err(&pdev->dev, "Failed to get tx memory resource\n");
         return -ENODEV;
     }
 
