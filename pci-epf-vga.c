@@ -12,6 +12,7 @@
 #define FRAME_BUFFER_BAR BAR_0
 #define VPN_BAR			BAR_2
 #define DMA_BAR			BAR_3
+#define DMA_BAR_SIZE 	0x1000
 #define VBIOS_FIRMWARE_FILE_NAME "vbios_fw.bin"
 struct pci_epf_vga{
 	struct pci_epf		*epf;
@@ -81,6 +82,7 @@ static void pci_epf_vga_unbind(struct pci_epf *epf)
 	struct pci_epc *epc = epf->epc;
 	struct ls_pcie *ls_pcie = dev_get_drvdata(epc->dev.parent);
 	dev_info(&epf->dev, "pci_epf_vga_unbind called\n");
+	ls_pcie_ep_clear_bar_raw(ls_pcie,epf->func_no,DMA_BAR);
 	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[VPN_BAR]);
 	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[FRAME_BUFFER_BAR]);
 	release_firmware(epf_vga->vbios_fw);
@@ -176,7 +178,7 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
         dev_err(dev, "Failed to set BAR%d\n", VPN_BAR);
 		goto claer_fb_bar;
     }
-
+	ls_pcie_ep_set_bar_raw(ls_pcie,epf->func_no,DMA_BAR,DMA_BAR_SIZE,PCI_BASE_ADDRESS_MEM_TYPE_32);
     return ret;
 claer_fb_bar:
 	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[FRAME_BUFFER_BAR]);

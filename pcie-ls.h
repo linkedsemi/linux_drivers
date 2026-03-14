@@ -59,6 +59,8 @@ int ls_pcie_set_outbound_atu(struct ls_pcie *pcie,struct dw_pcie_ob_atu_cfg *atu
 void ls_pcie_clear_outbound_atu(struct ls_pcie *pcie,u64 cpu_addr);
 int ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,dma_addr_t vbios_addr,u32 size);
 void ls_pcie_ep_clear_rom_bar(struct ls_pcie *pcie,u8 func_no);
+void ls_pcie_ep_set_bar_raw(struct ls_pcie *pcie,u8 func_no,enum pci_barno bar,size_t size,int flags);
+void ls_pcie_ep_clear_bar_raw(struct ls_pcie *pcie,u8 func_no,enum pci_barno bar);
 
 #endif
 

@@ -206,6 +206,30 @@ void ls_pcie_ep_clear_rom_bar(struct ls_pcie *pcie,u8 func_no)
 }
 EXPORT_SYMBOL(ls_pcie_ep_clear_rom_bar);
 
+void ls_pcie_ep_set_bar_raw(struct ls_pcie *pcie,u8 func_no,enum pci_barno bar,size_t size,int flags)
+{
+    struct dw_pcie *pci = &pcie->pci;
+    struct dw_pcie_ep *ep = &pci->ep;
+	u32 reg = PCI_BASE_ADDRESS_0 + (4 * bar);
+	dw_pcie_dbi_ro_wr_en(pci);
+	dw_pcie_ep_writel_dbi2(ep, func_no, reg, lower_32_bits(size - 1));
+	dw_pcie_ep_writel_dbi(ep, func_no, reg, flags);
+	dw_pcie_dbi_ro_wr_dis(pci);
+}
+EXPORT_SYMBOL(ls_pcie_ep_set_bar_raw);
+
+void ls_pcie_ep_clear_bar_raw(struct ls_pcie *pcie,u8 func_no,enum pci_barno bar)
+{
+    struct dw_pcie *pci = &pcie->pci;
+	struct dw_pcie_ep *ep = &pci->ep;
+	u32 reg = PCI_BASE_ADDRESS_0 + (4 * bar);
+	dw_pcie_dbi_ro_wr_en(pci);
+	dw_pcie_ep_writel_dbi2(ep, func_no, reg, 0x0);
+	dw_pcie_ep_writel_dbi(ep, func_no, reg, 0x0);
+	dw_pcie_dbi_ro_wr_dis(pci);
+}
+EXPORT_SYMBOL(ls_pcie_ep_clear_bar_raw);
+
 static void ls_pcie_remove(struct platform_device *pdev)
 {
 	struct ls_pcie *ls_pcie = platform_get_drvdata(pdev);
