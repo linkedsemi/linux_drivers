@@ -10,6 +10,8 @@
 #define VGA_VENDOR_ID 0x2222
 #define VGA_DEVICE_ID 0x1111
 #define FRAME_BUFFER_BAR BAR_0
+#define VPN_BAR			BAR_2
+#define DMA_BAR			BAR_3
 #define VBIOS_FIRMWARE_FILE_NAME "vbios_fw.bin"
 struct pci_epf_vga{
 	struct pci_epf		*epf;
@@ -79,6 +81,7 @@ static void pci_epf_vga_unbind(struct pci_epf *epf)
 	struct pci_epc *epc = epf->epc;
 	struct ls_pcie *ls_pcie = dev_get_drvdata(epc->dev.parent);
 	dev_info(&epf->dev, "pci_epf_vga_unbind called\n");
+	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[VPN_BAR]);
 	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[FRAME_BUFFER_BAR]);
 	release_firmware(epf_vga->vbios_fw);
 	ls_pcie_ep_clear_rom_bar(ls_pcie,epf->func_no);
@@ -95,8 +98,15 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
 	struct ls_pcie *ls_pcie = dev_get_drvdata(epc->dev.parent);
 	struct reserved_mem *rmem_vbios0 = ls_get_reserved_mem_by_name(ls_pcie->pci.dev,"vbios0");
 	struct reserved_mem *rmem_vga0 = ls_get_reserved_mem_by_name(ls_pcie->pci.dev,"vga0");
+	struct platform_device *pdev = to_platform_device(ls_pcie->pci.dev);
+	struct resource *vpn_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "vpn");
 	int ret;
 	dev_info(&epf->dev, "pci_epf_vga_bind called, func_no: %d\n", epf->func_no);
+	if(epf->func_no)
+	{
+		dev_err(dev, "FAIL: allocated pci vga func_no is %d which must be 0!\n",epf->func_no);
+		return -EINVAL;
+	}
 	if(!rmem_vbios0)
 	{
 		dev_err(dev, "Failed to get rmem_vbios0\n");
@@ -146,7 +156,7 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
 	epf->bar[FRAME_BUFFER_BAR].size = rmem_vga0->size;
 	epf->bar[FRAME_BUFFER_BAR].addr = NULL;
 	epf->bar[FRAME_BUFFER_BAR].barno = FRAME_BUFFER_BAR;
-	epf->bar[FRAME_BUFFER_BAR].flags = PCI_BASE_ADDRESS_MEM_TYPE_32;
+	epf->bar[FRAME_BUFFER_BAR].flags = PCI_BASE_ADDRESS_MEM_TYPE_64;
 	dev_info(dev, "fb_base phys addr: 0x%llx,size: 0x%lx\n", epf->bar[FRAME_BUFFER_BAR].phys_addr,epf->bar[FRAME_BUFFER_BAR].size);
 
 	ret = pci_epc_set_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[FRAME_BUFFER_BAR]);
@@ -154,7 +164,22 @@ static int pci_epf_vga_bind(struct pci_epf *epf)
         dev_err(dev, "Failed to set BAR%d\n", FRAME_BUFFER_BAR);
 		goto release_fw;
     }
+
+	epf->bar[VPN_BAR].phys_addr = vpn_res->start;
+	epf->bar[VPN_BAR].size = resource_size(vpn_res);
+	epf->bar[VPN_BAR].addr = NULL;
+	epf->bar[VPN_BAR].barno = VPN_BAR;
+	epf->bar[VPN_BAR].flags = PCI_BASE_ADDRESS_MEM_TYPE_32;
+	dev_info(dev, "vpn phys addr: 0x%llx,size: 0x%lx\n", epf->bar[VPN_BAR].phys_addr,epf->bar[VPN_BAR].size);
+	ret = pci_epc_set_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[VPN_BAR]);
+    if (ret) {
+        dev_err(dev, "Failed to set BAR%d\n", VPN_BAR);
+		goto claer_fb_bar;
+    }
+
     return ret;
+claer_fb_bar:
+	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[FRAME_BUFFER_BAR]);
 release_fw:
 	release_firmware(epf_vga->vbios_fw);
 clear_rom_bar:
