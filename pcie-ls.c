@@ -211,6 +211,7 @@ static void ls_pcie_remove(struct platform_device *pdev)
 	struct ls_pcie *ls_pcie = platform_get_drvdata(pdev);
     pci_epc_deinit_notify(ls_pcie->pci.ep.epc);
     dw_pcie_ep_deinit(&ls_pcie->pci.ep);
+    clk_disable_unprepare(ls_pcie->pcie_clk);
 }
 
 static void ls_pcie_ep_init(struct dw_pcie_ep *ep)
@@ -292,11 +293,24 @@ static int ls_pcie_probe(struct platform_device *pdev)
     }
     ls_pcie->pci.dev = dev;
     platform_set_drvdata(pdev,ls_pcie);
+
+    ls_pcie->pcie_clk = devm_clk_get_optional(dev, "pcie-clk");
+    if (IS_ERR(ls_pcie->pcie_clk)) {
+        dev_err(dev, "Failed to get pcie-clk\n");
+        return PTR_ERR(ls_pcie->pcie_clk);
+    }
+
+    ret = clk_prepare_enable(ls_pcie->pcie_clk);
+    if (ret) {
+        dev_err(dev, "Failed to enable pcie-clk, %d\n", ret);
+        return ret;
+    }
     switch(of_data->mode)
     {
     case DW_PCIE_RC_TYPE:
 		dev_err(dev, "ls pcie rc not supported\n");
         ret = -EINVAL;
+        goto unprepare_clk;
     break;
     case DW_PCIE_EP_TYPE:
         ls_pcie->pci.ep.ops = &pcie_ep_ops;
@@ -309,7 +323,7 @@ static int ls_pcie_probe(struct platform_device *pdev)
         ret = dw_pcie_ep_init(&ls_pcie->pci.ep);
         if(ret){
 			dev_err(dev, "dw_pcie_ep_init fail,%d\n",ret);
-            return ret;
+            goto unprepare_clk;
         }
 
         dev_info(dev,"pci->dbi_base=0x%px\n",ls_pcie->pci.dbi_base);
@@ -326,6 +340,7 @@ static int ls_pcie_probe(struct platform_device *pdev)
         if(ret) {
 			dev_err(dev, "dw_pcie_ep_init_registers fail,%d\n",ret);
             dw_pcie_ep_deinit(&ls_pcie->pci.ep);
+            goto unprepare_clk;
         }
         dev_info(dev, "pci_epc_init_notify\n");
         
@@ -335,8 +350,13 @@ static int ls_pcie_probe(struct platform_device *pdev)
 		dev_err(dev, "INVALID device type %d\n", of_data->mode);
 
         ret = -EINVAL;
+        goto unprepare_clk;
     break;
     }
+    return 0;
+
+unprepare_clk:
+    clk_disable_unprepare(ls_pcie->pcie_clk);
     return ret;
 }
 

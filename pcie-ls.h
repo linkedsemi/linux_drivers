@@ -44,6 +44,7 @@ enum cbuf_incr_type {
 struct ls_pcie {
     struct dw_pcie pci;
     struct regmap *pipesys_cfg;
+    struct clk *pcie_clk;
     u8 rom_bar_atu[LS_PCIE_MAX_FUNC];
     u8 msgd_ib_atu;
 };
