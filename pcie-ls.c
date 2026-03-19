@@ -137,7 +137,7 @@ int ls_pcie_set_outbound_atu(struct ls_pcie *pcie,struct dw_pcie_ob_atu_cfg *atu
 		dev_err(pci->dev, "No free outbound window\n");
 		return -EINVAL;
 	}
-    dev_info(pci->dev, "Set outbound MSGD ATU: atu_win=%d\n", free_win);
+    dev_info(pci->dev, "Set outbound ATU: atu_win=%d\n", free_win);
     atu_cfg->index = free_win;
     ret = dw_pcie_prog_outbound_atu(pci,atu_cfg);
     if(ret)
