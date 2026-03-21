@@ -3,10 +3,163 @@
 struct ls_pcie_of_data {
     enum dw_pcie_device_mode mode;
 };
+#define PIPE_CFG0_CFG_MSI_EN_OFFSET     0x18
+#define     CFG_MSI_EN_POS              5
+#define     CFG_MSI_EN_MASK             GENMASK(12,5)
+
+#define PIPE_CFG1_INT_CLR1_OFFSET       0x0
+#define     RADM_CORRECTABLE_ERR_CLR    BIT(16)
+#define     RADM_NONFATAL_ERR_CLR       BIT(17)
+#define     RADM_FATAL_ERR_CLR          BIT(18)
+
+#define PIPE_CFG1_INT_CLR2_OFFSET       0xc
+#define     ASSERT_INTA_GRT_CLR     BIT(2)
+#define     ASSERT_INTB_GRT_CLR     BIT(3)
+#define     ASSERT_INTC_GRT_CLR     BIT(4)
+#define     ASSERT_INTD_GRT_CLR     BIT(5)
+
+#define PIPE_CFG1_IP_INT_STAT_OFFSET    0x2c
+#define     RADM_CORRECTABLE_ERR    BIT(15)
+#define     RADM_NONFATAL_ERR       BIT(16)
+#define     RADM_FATAL_ERR          BIT(17)
+#define     ASSERT_INTA_GRT         BIT(18) 
+#define     ASSERT_INTB_GRT         BIT(19) 
+#define     ASSERT_INTC_GRT         BIT(20) 
+#define     ASSERT_INTD_GRT         BIT(21) 
+#define     RADM_INTA_ASSERTED      BIT(22)
+#define     RADM_INTB_ASSERTED      BIT(23)
+#define     RADM_INTC_ASSERTED      BIT(24)
+#define     RADM_INTD_ASSERTED      BIT(25)
+
+#define PIPE_CFG2_RADM_TRGT1_ATU_CBUF_ERR_INT_STAT_OFFSET 0xc
+#define PIPE_CFG2_CFG_SYS_ERR_RC_INT_STAT_OFFSET 0x10
+#define PIPE_CFG2_CFG_MSI_EN_INT_OFFSET 0x18
+#define     CFG_MSI_EN_INT_MASK_MASK GENMASK(7,0)
+#define     CFG_MSI_EN_INT_RAW_MASK  GENMASK(15,8)
+#define     CFG_MSI_EN_INT_STAT_POS  16
+#define     CFG_MSI_EN_INT_STAT_MASK GENMASK(23,16)
+#define PIPE_CFG2_CFG_MSI_EN_INT_CLR_OFFSET 0x1c
+#define PIPE_CFG2_RADM_PM_INT_OFFSET            0x20
+#define     LINK_REQ_RST_NOT_INT_MASK   BIT(0)
+#define     RADM_PM_PME_INT_MASK        BIT(1)
+#define     RADM_PM_TO_ACK_MASK         BIT(2)
+#define     RADM_PM_TURNOFF_MASK        BIT(3)
+#define     LINK_REQ_RST_NOT_INT_RAW    BIT(4)
+#define     RADM_PM_PME_INT_RAW         BIT(5)
+#define     RADM_PM_TO_ACK_RAW          BIT(6)
+#define     RADM_PM_TURNOFF_RAW         BIT(7)
+#define     LINK_REQ_RST_NOT_INT_STAT    BIT(8)
+#define     RADM_PM_PME_INT_STAT         BIT(9)
+#define     RADM_PM_TO_ACK_STAT          BIT(10)
+#define     RADM_PM_TURNOFF_STAT         BIT(11)
+#define PIPE_CFG2_RADM_PM_INT_CLR_OFFSET        0x24
+#define     LINK_REQ_RST_NOT_INT_CLR   BIT(0)
+#define     RADM_PM_PME_INT_CLR        BIT(1)
+#define     RADM_PM_TO_ACK_CLR         BIT(2)
+#define     RADM_PM_TURNOFF_CLR        BIT(3)
+#define PIPE_CFG2_MISC_INT_OFFSET               0x2c
+
 #define EP_FUNC_REG_OFFSET 0x10000
 #define NUM_DMA_WR_CHAN 8
 #define NUM_DMA_RD_CHAN 8
 #define ATU_ROM_BAR_IDX 6
+
+static irqreturn_t ls_pcie_misc_irq_thread(int irq, void *arg)
+{
+    struct ls_pcie *ls_pcie = arg;
+    int err;
+    u32 msi_en_int_stat,radm_trgt1_atu_cbuf_err_int_stat,cfg_sys_err_rc_int_stat,radm_pm_int_stat,misc_int_stat;
+    err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + PIPE_CFG2_CFG_MSI_EN_INT_OFFSET,&msi_en_int_stat);
+    BUG_ON(err);
+    if(msi_en_int_stat & CFG_MSI_EN_INT_STAT_MASK)
+    {
+        err = regmap_write(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + PIPE_CFG2_CFG_MSI_EN_INT_CLR_OFFSET, 
+            (msi_en_int_stat & CFG_MSI_EN_INT_STAT_MASK)>>CFG_MSI_EN_INT_STAT_POS);
+        BUG_ON(err);
+        for(u8 i=0;i<LS_PCIE_MAX_FUNC;++i)
+        {
+            if((msi_en_int_stat & (i<<CFG_MSI_EN_INT_STAT_POS))&& ls_pcie->cfg_msi_en_callback[i])
+            {
+                u32 cfg_msi_en;
+                err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg0 + PIPE_CFG0_CFG_MSI_EN_OFFSET,&cfg_msi_en);
+                BUG_ON(err);
+                ls_pcie->cfg_msi_en_callback[i](ls_pcie,i,cfg_msi_en>>CFG_MSI_EN_POS>>i);
+            }
+        }
+    }
+    err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + 
+        PIPE_CFG2_RADM_PM_INT_OFFSET,&radm_pm_int_stat);
+    BUG_ON(err);
+    if(radm_pm_int_stat & LINK_REQ_RST_NOT_INT_STAT)
+    {
+        err = regmap_write(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + PIPE_CFG2_RADM_PM_INT_CLR_OFFSET,LINK_REQ_RST_NOT_INT_CLR);
+        BUG_ON(err);
+        dw_pcie_ep_linkdown(&ls_pcie->pci.ep);
+    }
+    err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + 
+        PIPE_CFG2_RADM_TRGT1_ATU_CBUF_ERR_INT_STAT_OFFSET,&radm_trgt1_atu_cbuf_err_int_stat);
+    BUG_ON(err);
+    err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + 
+        PIPE_CFG2_CFG_SYS_ERR_RC_INT_STAT_OFFSET,&cfg_sys_err_rc_int_stat);
+    BUG_ON(err);
+    err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + 
+        PIPE_CFG2_MISC_INT_OFFSET,&misc_int_stat);
+    BUG_ON(err);
+    return IRQ_HANDLED;
+}
+
+static irqreturn_t ls_pcie_smlh_link_irq_thread(int irq, void *arg)
+{
+    struct ls_pcie *ls_pcie = arg;
+    dw_pcie_ep_linkup(&ls_pcie->pci.ep);
+    dev_info(ls_pcie->pci.dev,"ls_pcie_smlh_link_irq_thread\n");
+    return IRQ_HANDLED;
+}
+
+static irqreturn_t ls_pcie_ip_irq_thread(int irq, void *arg)
+{
+    struct ls_pcie *ls_pcie = arg;
+    u32 int_stat;
+    int err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg1 + PIPE_CFG1_IP_INT_STAT_OFFSET,&int_stat);
+    BUG_ON(err);
+    if(int_stat & RADM_CORRECTABLE_ERR)
+    {
+        dev_err(ls_pcie->pci.dev,"radm correctable err\n");
+        regmap_write(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg1 + PIPE_CFG1_INT_CLR1_OFFSET, RADM_CORRECTABLE_ERR_CLR);
+    }
+    if(int_stat & RADM_NONFATAL_ERR)
+    {
+        dev_err(ls_pcie->pci.dev,"radm nonfatal err\n");
+        regmap_write(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg1 + PIPE_CFG1_INT_CLR1_OFFSET, RADM_NONFATAL_ERR_CLR);
+    }
+    if(int_stat & RADM_FATAL_ERR)
+    {
+        dev_err(ls_pcie->pci.dev,"radm nonfatal err\n");
+        regmap_write(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg1 + PIPE_CFG1_INT_CLR1_OFFSET, RADM_FATAL_ERR_CLR);
+    }
+    return IRQ_HANDLED;
+}
+
+static irqreturn_t ls_pcie_radm_to_irq_thread(int irq, void *arg)
+{
+    return IRQ_HANDLED;
+}
+
+static irqreturn_t ls_pcie_aux_irq_thread(int irq, void *arg)
+{
+    return IRQ_HANDLED;
+}
+
+static irqreturn_t ls_pcie_msg_irq_thread(int irq, void *arg)
+{
+    return IRQ_HANDLED;
+}
+
+void ls_pcie_set_msi_en_callback(struct ls_pcie *pcie,u8 func_no,void (*cb)(struct ls_pcie *,u8,u8))
+{
+    pcie->cfg_msi_en_callback[func_no] = cb;
+}
+EXPORT_SYMBOL(ls_pcie_set_msi_en_callback);
 
 struct reserved_mem *ls_get_reserved_mem_by_name(struct device *dev,const char *name)
 {
@@ -288,10 +441,89 @@ static const struct dw_pcie_ep_ops pcie_ep_ops = {
 	.get_dbi_offset = ls_pcie_ep_get_dbi_offset,
 };
 
+static int irq_setup(struct platform_device *pdev,struct ls_pcie *ls_pcie)
+{
+	struct device *dev = &pdev->dev;
+    int irq,ret;
+    irq = platform_get_irq_byname(pdev,"smlh_link");
+    if(irq < 0)
+    {
+		dev_err(dev, "cannot get smlh link irq\n");
+        return irq;
+    }
+    ret = devm_request_threaded_irq(dev,irq,NULL,ls_pcie_smlh_link_irq_thread, IRQF_ONESHOT,dev_name(dev),ls_pcie);
+    if(ret<0) {
+		dev_err(dev, "cannot request smlh link irq\n");
+        return ret;
+    }
+
+    irq = platform_get_irq_byname(pdev,"ip");
+    if(irq < 0)
+    {
+		dev_err(dev, "cannot get ip irq\n");
+        return irq;
+    }
+    ret = devm_request_threaded_irq(dev,irq,NULL,ls_pcie_ip_irq_thread, IRQF_ONESHOT,dev_name(dev),ls_pcie);
+    if(ret<0) {
+		dev_err(dev, "cannot request ip irq\n");
+        return ret;
+    }
+
+    irq = platform_get_irq_byname(pdev,"radm_to");
+    if(irq < 0)
+    {
+		dev_err(dev, "cannot get radm_to irq\n");
+        return irq;
+    }
+    ret = devm_request_threaded_irq(dev,irq,NULL,ls_pcie_radm_to_irq_thread, IRQF_ONESHOT,dev_name(dev),ls_pcie);
+    if(ret<0) {
+		dev_err(dev, "cannot request radm_to irq\n");
+        return ret;
+    }
+
+    irq = platform_get_irq_byname(pdev,"aux");
+    if(irq < 0)
+    {
+		dev_err(dev, "cannot get aux irq\n");
+        return irq;
+    }
+    ret = devm_request_threaded_irq(dev,irq,NULL,ls_pcie_aux_irq_thread, IRQF_ONESHOT,dev_name(dev),ls_pcie);
+    if(ret<0) {
+		dev_err(dev, "cannot request aux irq\n");
+        return ret;
+    }
+
+    irq = platform_get_irq_byname(pdev,"msg");
+    if(irq < 0)
+    {
+		dev_err(dev, "cannot get msg irq\n");
+        return irq;
+    }
+    ret = devm_request_threaded_irq(dev,irq,NULL,ls_pcie_msg_irq_thread, IRQF_ONESHOT,dev_name(dev),ls_pcie);
+    if(ret<0) {
+		dev_err(dev, "cannot request msg irq\n");
+        return ret;
+    }
+
+    irq = platform_get_irq_byname(pdev,"misc");
+    if(irq < 0)
+    {
+		dev_err(dev, "cannot get misc irq\n");
+        return irq;
+    }
+    ret = devm_request_threaded_irq(dev,irq,NULL,ls_pcie_misc_irq_thread, IRQF_ONESHOT,dev_name(dev),ls_pcie);
+    if(ret<0) {
+		dev_err(dev, "cannot request misc irq\n");
+        return ret;
+    }
+    return 0;
+}
+
 static int ls_pcie_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
     const struct ls_pcie_of_data *of_data = of_device_get_match_data(dev);
+    struct resource *cfg[3];
     dev_info(dev, "ls pcie probe entry,platform_device %px\n",pdev);
     int ret = 0;
     if(!of_data){
@@ -309,6 +541,29 @@ static int ls_pcie_probe(struct platform_device *pdev)
         dev_err(dev, "Failed to get pipesys syscon regmap\n");
         return PTR_ERR(ls_pcie->pipesys_cfg);
     }
+
+    cfg[0] = platform_get_resource_byname(pdev,IORESOURCE_MEM,"pipe_cfg0");
+    if (!cfg[0]) {
+        dev_err(&pdev->dev, "Failed to get pipe_cfg0 resource\n");
+        return -ENODEV;
+    }
+
+    cfg[1] = platform_get_resource_byname(pdev,IORESOURCE_MEM,"pipe_cfg1");
+    if (!cfg[1]) {
+        dev_err(&pdev->dev, "Failed to get pipe_cfg1 resource\n");
+        return -ENODEV;
+    }
+
+    cfg[2] = platform_get_resource_byname(pdev,IORESOURCE_MEM,"pipe_cfg2");
+    if (!cfg[2]) {
+        dev_err(&pdev->dev, "Failed to get pipe_cfg2 resource\n");
+        return -ENODEV;
+    }
+
+    ls_pcie->pipe_cfg0 = cfg[0]->start;
+    ls_pcie->pipe_cfg1 = cfg[1]->start;
+    ls_pcie->pipe_cfg2 = cfg[2]->start;
+
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
     if(ret)
     {
@@ -317,6 +572,13 @@ static int ls_pcie_probe(struct platform_device *pdev)
     }
     ls_pcie->pci.dev = dev;
     platform_set_drvdata(pdev,ls_pcie);
+
+    ret = irq_setup(pdev,ls_pcie);
+    if(ret < 0)
+    {
+        dev_err(dev, "irq_setup fail,%d\n",ret);
+        return ret;
+    }
 
     ls_pcie->pcie_clk = devm_clk_get_optional(dev, "pcie-clk");
     if (IS_ERR(ls_pcie->pcie_clk)) {

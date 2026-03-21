@@ -18,6 +18,7 @@
 #include <linux/resource.h>
 #include <linux/types.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/regmap.h>
 #include "pcie-designware.h"
 #include "dw-edma-core.h"
 
@@ -45,9 +46,12 @@ struct ls_pcie {
     struct dw_pcie pci;
     struct regmap *pipesys_cfg;
     struct clk *pcie_clk;
+    void (*cfg_msi_en_callback[LS_PCIE_MAX_FUNC])(struct ls_pcie *,u8 func_no,u8 en);
+    u16 pipe_cfg0,pipe_cfg1,pipe_cfg2;
     u8 rom_bar_atu[LS_PCIE_MAX_FUNC];
     u8 msgd_ib_atu;
 };
+void ls_pcie_set_msi_en_callback(struct ls_pcie *pcie,u8 func_no,void (*cb)(struct ls_pcie *,u8,u8));
 struct reserved_mem *ls_get_reserved_mem_by_name(struct device *dev,const char *name);
 struct dma_chan *ls_pcie_request_dma_chan(struct ls_pcie *priv, bool write);
 void ls_pcie_dma_release_chan(struct dma_chan *chan);
