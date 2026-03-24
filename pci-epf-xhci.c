@@ -7,12 +7,16 @@
 #include <linux/pci-epf.h>
 #include <linux/pci_regs.h>
 #include "pcie-ls.h"
+#define XHCI_HC_REQ_ADDR_BASE 0x8000000000000000ULL
 #define XHCI_VENDOR_ID 0x2222
 #define XHCI_DEVICE_ID 0x3333
 
 struct pci_epf_xhci {
 	struct pci_epf		*epf;
-	const struct pci_epf_device_id *id;
+	phys_addr_t msi_msg_data_phy_addr;
+	u32 *msi_msg_data;
+	phys_addr_t msi_mem_phy_addr;
+	void *msi_mem;
 };
 
 static struct pci_epf_header xhci_header = {
@@ -23,6 +27,37 @@ static struct pci_epf_header xhci_header = {
 	.progif_code = PCI_CLASS_SERIAL_USB_XHCI & 0xff,
     .interrupt_pin	= PCI_INTERRUPT_UNKNOWN,
 };
+
+static void msi_dma_set(u64 msi_src_addr,u64 msi_dst_addr)
+{
+
+}
+
+static void msi_dma_clear(void)
+{
+
+}
+
+static void xhci_msi_en_callback(struct ls_pcie *pcie,u8 func_no,u8 en,void *param)
+{
+	struct pci_epf_xhci *epf_xhci = param;
+	struct pci_epc *epc = pcie->pci.ep.epc;
+	if(en)
+	{
+		u32 msi_addr_low = dw_pcie_readl_dbi(&pcie->pci,MSI_ADDR_LOW_OFFSET);
+		u32 msi_addr_high = dw_pcie_readl_dbi(&pcie->pci,MSI_ADDR_HIGH_OFFSET);
+		u64 msi_addr = (u64)msi_addr_high<<32 | msi_addr_low;
+		u32 aligned_offset = msi_addr & (epc->mem->window.page_size - 1);
+		msi_addr = ALIGN_DOWN(msi_addr, epc->mem->window.page_size);
+		pci_epc_map_addr(epc,func_no,0,epf_xhci->msi_mem_phy_addr,msi_addr,epc->mem->window.page_size);
+		*epf_xhci->msi_msg_data = dw_pcie_readw_dbi(&pcie->pci,MSI_DATA_OFFSET);
+		msi_dma_set(epf_xhci->msi_msg_data_phy_addr,epf_xhci->msi_mem_phy_addr + aligned_offset);
+	}else
+	{
+		msi_dma_clear();
+		pci_epc_unmap_addr(epc,func_no,0,epf_xhci->msi_mem_phy_addr);
+	}
+}
 
 static int pci_epf_xhci_bind(struct pci_epf *epf)
 {
@@ -38,13 +73,13 @@ static int pci_epf_xhci_bind(struct pci_epf *epf)
 	int ret;
     dev_info(dev, "pci_epf_xhci_bind called\n");
 
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, epf_xhci->id->name);
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, epf->id->name);
 	if(!res){
-		dev_err(dev, "Failed to get \"%s\" resource\n", epf_xhci->id->name);
+		dev_err(dev, "Failed to get \"%s\" resource\n", epf->id->name);
 		return -ENODEV;
 	}
 	dev_info(dev, "\"%s\" resource start: 0x%llx, size: %llu,func_no: %d\n", 
-		epf_xhci->id->name, res->start, resource_size(res), epf->func_no);
+		epf->id->name, res->start, resource_size(res), epf->func_no);
 	
 	ret = pci_epc_write_header(epc, epf->func_no, epf->vfunc_no, header);
 	if (ret) {
@@ -76,28 +111,58 @@ static int pci_epf_xhci_bind(struct pci_epf *epf)
 		return ret;
 	}
 	
-	if(strcmp(epf_xhci->id->name, "xhci_hc") == 0){
+	if(strcmp(epf->id->name, "xhci_hc") == 0){
 		struct dw_pcie_ob_atu_cfg atu_cfg = {
 			.func_no = epf->func_no,
 			.type = PCIE_ATU_TYPE_MEM,
-			.cpu_addr = 0x8000000000000000ULL,
+			.cpu_addr = XHCI_HC_REQ_ADDR_BASE,
 			.pci_addr = 0x0,
 			.size = ls_pcie->pci.region_limit,
 		};
 		ret = ls_pcie_set_outbound_atu(ls_pcie, &atu_cfg);
 		if(ret) {
 			dev_err(dev, "Failed to set outbound ATU for xhci_hc\n");
-			pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[BAR_0]);
-			return ret;
+			goto clear_bar;
+		}
+		epf_xhci->msi_msg_data = dma_alloc_coherent(ls_pcie->pci.dev,sizeof(*epf_xhci->msi_msg_data),
+			&epf_xhci->msi_msg_data_phy_addr,GFP_KERNEL);
+		if(IS_ERR(epf_xhci->msi_msg_data))
+		{
+			dev_err(dev, "Failed to map xhci msi_msg_data\n");
+			ret = PTR_ERR(epf_xhci->msi_msg_data);
+			goto clear_outbound;
+		}
+		ls_pcie_set_msi_en_callback(ls_pcie,epf->func_no,xhci_msi_en_callback,epf_xhci);
+		epf_xhci->msi_mem = pci_epc_mem_alloc_addr(epc, &epf_xhci->msi_mem_phy_addr,
+							epc->mem->window.page_size);
+		if(IS_ERR(epf_xhci->msi_mem))
+		{
+			dev_err(dev, "Failed to alloc msi_mem\n");
+			ret = PTR_ERR(epf_xhci->msi_mem);
+			goto free_dma_mem;
 		}
 	}
 	return 0;
+free_dma_mem:
+	dma_free_coherent(ls_pcie->pci.dev,sizeof(*epf_xhci->msi_msg_data),epf_xhci->msi_msg_data,epf_xhci->msi_msg_data_phy_addr);
+clear_outbound:
+	ls_pcie_clear_outbound_atu(ls_pcie,XHCI_HC_REQ_ADDR_BASE);
+clear_bar:
+	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[BAR_0]);
+	return ret;
 }
 
 static void pci_epf_xhci_unbind(struct pci_epf *epf)
 {
 	struct pci_epc *epc = epf->epc;
+	struct pci_epf_xhci *epf_xhci = epf_get_drvdata(epf);
+	struct ls_pcie *ls_pcie = dev_get_drvdata(epc->dev.parent);
     dev_info(&epf->dev, "pci_epf_xhci_unbind called\n");
+	if(strcmp(epf->id->name, "xhci_hc") == 0){
+		pci_epc_mem_free_addr(epc,epf_xhci->msi_mem_phy_addr,epf_xhci->msi_mem,epc->mem->window.page_size);
+		dma_free_coherent(ls_pcie->pci.dev,sizeof(*epf_xhci->msi_msg_data),epf_xhci->msi_msg_data,epf_xhci->msi_msg_data_phy_addr);
+		ls_pcie_clear_outbound_atu(ls_pcie,XHCI_HC_REQ_ADDR_BASE);
+	}
 	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no,&epf->bar[BAR_0]);
 	// iounmap(epf->bar[BAR_0].addr);
 }
@@ -161,7 +226,6 @@ static int pci_epf_xhci_probe(struct pci_epf *epf,
     epf->header = &xhci_header;
     epf->event_ops = &pci_epf_xhci_event_ops;
     epf_xhci->epf = epf;
-	epf_xhci->id = id;
     epf_set_drvdata(epf,epf_xhci);
 	return 0;
 }

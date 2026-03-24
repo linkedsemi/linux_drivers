@@ -7,16 +7,19 @@ struct ls_pcie_of_data {
 #define     CFG_MSI_EN_POS              5
 #define     CFG_MSI_EN_MASK             GENMASK(12,5)
 
-#define PIPE_CFG1_INT_CLR1_OFFSET       0x0
+#define PIPE_CFG1_INT_CLR1_OFFSET       0x0         //0xba0
 #define     RADM_CORRECTABLE_ERR_CLR    BIT(16)
 #define     RADM_NONFATAL_ERR_CLR       BIT(17)
 #define     RADM_FATAL_ERR_CLR          BIT(18)
 
-#define PIPE_CFG1_INT_CLR2_OFFSET       0xc
+#define PIPE_CFG1_INT_CLR2_OFFSET       0xc         //0xbac
 #define     ASSERT_INTA_GRT_CLR     BIT(2)
 #define     ASSERT_INTB_GRT_CLR     BIT(3)
 #define     ASSERT_INTC_GRT_CLR     BIT(4)
 #define     ASSERT_INTD_GRT_CLR     BIT(5)
+
+#define PIPE_CFG1_IP_INT_MASK_OFFSET    0x1c        //0xbbc
+#define     SMLH_LINK_UP            BIT(0)
 
 #define PIPE_CFG1_IP_INT_STAT_OFFSET    0x2c
 #define     RADM_CORRECTABLE_ERR    BIT(15)
@@ -31,15 +34,15 @@ struct ls_pcie_of_data {
 #define     RADM_INTC_ASSERTED      BIT(24)
 #define     RADM_INTD_ASSERTED      BIT(25)
 
-#define PIPE_CFG2_RADM_TRGT1_ATU_CBUF_ERR_INT_STAT_OFFSET 0xc
-#define PIPE_CFG2_CFG_SYS_ERR_RC_INT_STAT_OFFSET 0x10
-#define PIPE_CFG2_CFG_MSI_EN_INT_OFFSET 0x18
+#define PIPE_CFG2_RADM_TRGT1_ATU_CBUF_ERR_INT_STAT_OFFSET 0xc   //0xc9c
+#define PIPE_CFG2_CFG_SYS_ERR_RC_INT_STAT_OFFSET 0x10           //0xca0
+#define PIPE_CFG2_CFG_MSI_EN_INT_OFFSET 0x18                    //0xca8
 #define     CFG_MSI_EN_INT_MASK_MASK GENMASK(7,0)
 #define     CFG_MSI_EN_INT_RAW_MASK  GENMASK(15,8)
 #define     CFG_MSI_EN_INT_STAT_POS  16
 #define     CFG_MSI_EN_INT_STAT_MASK GENMASK(23,16)
-#define PIPE_CFG2_CFG_MSI_EN_INT_CLR_OFFSET 0x1c
-#define PIPE_CFG2_RADM_PM_INT_OFFSET            0x20
+#define PIPE_CFG2_CFG_MSI_EN_INT_CLR_OFFSET 0x1c                //0xcac
+#define PIPE_CFG2_RADM_PM_INT_OFFSET            0x20            //0xcb0
 #define     LINK_REQ_RST_NOT_INT_MASK   BIT(0)
 #define     RADM_PM_PME_INT_MASK        BIT(1)
 #define     RADM_PM_TO_ACK_MASK         BIT(2)
@@ -83,7 +86,7 @@ static irqreturn_t ls_pcie_misc_irq_thread(int irq, void *arg)
                 u32 cfg_msi_en;
                 err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg0 + PIPE_CFG0_CFG_MSI_EN_OFFSET,&cfg_msi_en);
                 BUG_ON(err);
-                ls_pcie->cfg_msi_en_callback[i](ls_pcie,i,cfg_msi_en>>CFG_MSI_EN_POS>>i);
+                ls_pcie->cfg_msi_en_callback[i](ls_pcie,i,cfg_msi_en>>CFG_MSI_EN_POS>>i,ls_pcie->cfg_msi_en_param[i]);
             }
         }
     }
@@ -162,9 +165,10 @@ static irqreturn_t ls_pcie_msg_irq_thread(int irq, void *arg)
     return IRQ_HANDLED;
 }
 
-void ls_pcie_set_msi_en_callback(struct ls_pcie *pcie,u8 func_no,void (*cb)(struct ls_pcie *,u8,u8))
+void ls_pcie_set_msi_en_callback(struct ls_pcie *pcie,u8 func_no,msi_en_cb_t cb,void *param)
 {
     pcie->cfg_msi_en_callback[func_no] = cb;
+    pcie->cfg_msi_en_param[func_no] = param;
 }
 EXPORT_SYMBOL(ls_pcie_set_msi_en_callback);
 
@@ -648,6 +652,15 @@ static int ls_pcie_probe(struct platform_device *pdev)
         goto unprepare_clk;
     break;
     }
+    ret = regmap_update_bits(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg1 + PIPE_CFG1_IP_INT_MASK_OFFSET,
+        SMLH_LINK_UP,SMLH_LINK_UP);
+    BUG_ON(ret);
+    ret = regmap_update_bits(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + PIPE_CFG2_CFG_MSI_EN_INT_OFFSET,
+        CFG_MSI_EN_INT_MASK_MASK,CFG_MSI_EN_INT_MASK_MASK);
+    BUG_ON(ret);
+    ret = regmap_update_bits(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + PIPE_CFG2_RADM_PM_INT_OFFSET,
+        LINK_REQ_RST_NOT_INT_MASK,LINK_REQ_RST_NOT_INT_MASK);
+    BUG_ON(ret);
     return 0;
 
 unprepare_clk:
