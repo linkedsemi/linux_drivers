@@ -120,6 +120,7 @@ static irqreturn_t ls_pcie_ip_irq_thread(int irq, void *arg)
 {
     struct ls_pcie *ls_pcie = arg;
     u32 int_stat;
+    dev_info(ls_pcie->pci.dev,"ls_pcie_ip_irq_thread\n");
     int err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg1 + PIPE_CFG1_IP_INT_STAT_OFFSET,&int_stat);
     BUG_ON(err);
     if(int_stat & RADM_CORRECTABLE_ERR)
@@ -142,16 +143,22 @@ static irqreturn_t ls_pcie_ip_irq_thread(int irq, void *arg)
 
 static irqreturn_t ls_pcie_radm_to_irq_thread(int irq, void *arg)
 {
+    struct ls_pcie *ls_pcie = arg;
+    dev_info(ls_pcie->pci.dev,"ls_pcie_radm_to_irq_thread\n");
     return IRQ_HANDLED;
 }
 
 static irqreturn_t ls_pcie_aux_irq_thread(int irq, void *arg)
 {
+    struct ls_pcie *ls_pcie = arg;
+    dev_info(ls_pcie->pci.dev,"ls_pcie_aux_irq_thread\n");
     return IRQ_HANDLED;
 }
 
 static irqreturn_t ls_pcie_msg_irq_thread(int irq, void *arg)
 {
+    struct ls_pcie *ls_pcie = arg;
+    dev_info(ls_pcie->pci.dev,"ls_pcie_msg_irq_thread\n");
     return IRQ_HANDLED;
 }
 
@@ -394,10 +401,13 @@ static void ls_pcie_remove(struct platform_device *pdev)
 static void ls_pcie_ep_init(struct dw_pcie_ep *ep)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_ep(ep);
+    struct ls_pcie *ls_pcie = container_of(pci,struct ls_pcie, pci);
 	enum pci_barno bar;
-
+    dev_info(pci->dev, "ls_pcie_ep_init\n");
 	for (bar = 0; bar < PCI_STD_NUM_BARS; bar++)
 		dw_pcie_ep_reset_bar(pci, bar);
+    for(u8 i=0;i<LS_PCIE_MAX_FUNC;++i)
+        ls_pcie_ep_clear_rom_bar(ls_pcie,i);
 }
 
 static int ls_pcie_ep_raise_irq(struct dw_pcie_ep *ep, u8 func_no,
@@ -601,7 +611,6 @@ static int ls_pcie_probe(struct platform_device *pdev)
     case DW_PCIE_EP_TYPE:
         ls_pcie->pci.ep.ops = &pcie_ep_ops;
         ls_pcie->pci.ep.page_size = SZ_64K;
-        dev_info(dev, "dw_pcie_ep_init\n");
         ls_pcie->pci.edma.nr_irqs = 1;
         ls_pcie->pci.edma.ll_wr_cnt = NUM_DMA_WR_CHAN;
         ls_pcie->pci.edma.ll_rd_cnt = NUM_DMA_RD_CHAN;
