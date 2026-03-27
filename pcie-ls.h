@@ -55,6 +55,8 @@ struct ls_pcie {
     u16 pipe_cfg0,pipe_cfg1,pipe_cfg2;
     u8 rom_bar_atu[LS_PCIE_MAX_FUNC];
     u8 msgd_ib_atu;
+    u8 cfg_msi_en_int_status;
+    u8 link_req_rst_not_status;
 };
 void ls_pcie_set_msi_en_callback(struct ls_pcie *pcie,u8 func_no,msi_en_cb_t cb,void *param);
 struct reserved_mem *ls_get_reserved_mem_by_name(struct device *dev,const char *name);

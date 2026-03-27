@@ -67,48 +67,67 @@ struct ls_pcie_of_data {
 #define NUM_DMA_RD_CHAN 8
 #define ATU_ROM_BAR_IDX 6
 
-static irqreturn_t ls_pcie_misc_irq_thread(int irq, void *arg)
+static irqreturn_t ls_pcie_misc_irq_thread(int irq,void *arg)
 {
     struct ls_pcie *ls_pcie = arg;
     int err;
-    u32 msi_en_int_stat,radm_trgt1_atu_cbuf_err_int_stat,cfg_sys_err_rc_int_stat,radm_pm_int_stat,misc_int_stat;
+    u32 cfg_msi_en;
+    err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg0 + PIPE_CFG0_CFG_MSI_EN_OFFSET,&cfg_msi_en);
+    BUG_ON(err);
+    dev_info(ls_pcie->pci.dev,"cfg_msi_en %x,int status %x\n",cfg_msi_en,ls_pcie->cfg_msi_en_int_status);
+    for(u8 i=0;i<LS_PCIE_MAX_FUNC;++i)
+    {
+        if((ls_pcie->cfg_msi_en_int_status & (1<<i))&& ls_pcie->cfg_msi_en_callback[i])
+        {
+            ls_pcie->cfg_msi_en_callback[i](ls_pcie,i,cfg_msi_en>>CFG_MSI_EN_POS>>i,ls_pcie->cfg_msi_en_param[i]);
+        }
+    }
+    ls_pcie->cfg_msi_en_int_status = 0;
+    if(ls_pcie->link_req_rst_not_status)
+    {
+        dev_info(ls_pcie->pci.dev,"link_req_rst_not_status\n");
+        dw_pcie_ep_linkdown(&ls_pcie->pci.ep);
+    }
+    ls_pcie->link_req_rst_not_status = 0;
+    return IRQ_HANDLED;
+}
+
+static irqreturn_t ls_pcie_misc_hard_irq(int irq, void *arg)
+{
+    struct ls_pcie *ls_pcie = arg;
+    int err;
+    u32 msi_en_int_stat,radm_pm_int_stat;
     err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + PIPE_CFG2_CFG_MSI_EN_INT_OFFSET,&msi_en_int_stat);
     BUG_ON(err);
+    dev_info(ls_pcie->pci.dev,"msi_en_int_stat %x\n",msi_en_int_stat);
     if(msi_en_int_stat & CFG_MSI_EN_INT_STAT_MASK)
     {
         err = regmap_write(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + PIPE_CFG2_CFG_MSI_EN_INT_CLR_OFFSET, 
             (msi_en_int_stat & CFG_MSI_EN_INT_STAT_MASK)>>CFG_MSI_EN_INT_STAT_POS);
         BUG_ON(err);
-        for(u8 i=0;i<LS_PCIE_MAX_FUNC;++i)
-        {
-            if((msi_en_int_stat & (i<<CFG_MSI_EN_INT_STAT_POS))&& ls_pcie->cfg_msi_en_callback[i])
-            {
-                u32 cfg_msi_en;
-                err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg0 + PIPE_CFG0_CFG_MSI_EN_OFFSET,&cfg_msi_en);
-                BUG_ON(err);
-                ls_pcie->cfg_msi_en_callback[i](ls_pcie,i,cfg_msi_en>>CFG_MSI_EN_POS>>i,ls_pcie->cfg_msi_en_param[i]);
-            }
-        }
+        ls_pcie->cfg_msi_en_int_status = (msi_en_int_stat & CFG_MSI_EN_INT_STAT_MASK)>>CFG_MSI_EN_INT_STAT_POS;
     }
     err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + 
         PIPE_CFG2_RADM_PM_INT_OFFSET,&radm_pm_int_stat);
     BUG_ON(err);
+    dev_info(ls_pcie->pci.dev,"radm_pm_int_stat %x\n",radm_pm_int_stat);
     if(radm_pm_int_stat & LINK_REQ_RST_NOT_INT_STAT)
     {
         err = regmap_write(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + PIPE_CFG2_RADM_PM_INT_CLR_OFFSET,LINK_REQ_RST_NOT_INT_CLR);
         BUG_ON(err);
-        dw_pcie_ep_linkdown(&ls_pcie->pci.ep);
+        ls_pcie->link_req_rst_not_status = 1;
     }
-    err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + 
-        PIPE_CFG2_RADM_TRGT1_ATU_CBUF_ERR_INT_STAT_OFFSET,&radm_trgt1_atu_cbuf_err_int_stat);
-    BUG_ON(err);
-    err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + 
-        PIPE_CFG2_CFG_SYS_ERR_RC_INT_STAT_OFFSET,&cfg_sys_err_rc_int_stat);
-    BUG_ON(err);
-    err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + 
-        PIPE_CFG2_MISC_INT_OFFSET,&misc_int_stat);
-    BUG_ON(err);
-    return IRQ_HANDLED;
+    //u32 radm_trgt1_atu_cbuf_err_int_stat,cfg_sys_err_rc_int_stat,misc_int_stat;
+    // err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + 
+    //     PIPE_CFG2_RADM_TRGT1_ATU_CBUF_ERR_INT_STAT_OFFSET,&radm_trgt1_atu_cbuf_err_int_stat);
+    // BUG_ON(err);
+    // err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + 
+    //     PIPE_CFG2_CFG_SYS_ERR_RC_INT_STAT_OFFSET,&cfg_sys_err_rc_int_stat);
+    // BUG_ON(err);
+    // err = regmap_read(ls_pcie->pipesys_cfg,ls_pcie->pipe_cfg2 + 
+    //     PIPE_CFG2_MISC_INT_OFFSET,&misc_int_stat);
+    // BUG_ON(err);
+    return IRQ_WAKE_THREAD;
 }
 
 static irqreturn_t ls_pcie_smlh_link_irq_thread(int irq, void *arg)
@@ -525,7 +544,7 @@ static int irq_setup(struct platform_device *pdev,struct ls_pcie *ls_pcie)
 		dev_err(dev, "cannot get misc irq\n");
         return irq;
     }
-    ret = devm_request_threaded_irq(dev,irq,NULL,ls_pcie_misc_irq_thread, IRQF_ONESHOT,dev_name(dev),ls_pcie);
+    ret = devm_request_threaded_irq(dev,irq,ls_pcie_misc_hard_irq,ls_pcie_misc_irq_thread, IRQF_ONESHOT,dev_name(dev),ls_pcie);
     if(ret<0) {
 		dev_err(dev, "cannot request misc irq\n");
         return ret;
