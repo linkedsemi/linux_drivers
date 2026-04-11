@@ -1053,14 +1053,7 @@ static void ls_pcie_vusb_epn_match(struct ls_pcie_vusb_slot *slot, struct ls_pci
         struct ls_pcie_vusb *vusb = slot->vusb;
         int dma_ret = 0;
 
-        printk("slot %d ep_index = %d, req->ep = 0x%x, actual_len = %d, cpu_buf_len = %d, stall = %d\n", slot->id, ep_index, req->ep, actual_len, cpu_buf_len, req->stall);
-        if (req->data && actual_len) {
-            printk("req->data %p data_dma %pad len %zu\n", req->data,
-                   &req->data_dma, req->len);
-            if (req->ep & USB_DIR_IN)
-                ls_pcie_vusb_hex_dump("epn match IN req->data:", req->data,
-                                      actual_len);
-        }
+        printk("vusb slot %d ep_index = %d, req->ep = 0x%x, actual_len = %d, cpu_buf_len = %d, stall = %d\n", slot->id, ep_index, req->ep, actual_len, cpu_buf_len, req->stall);
 
         if (req->stall) {
             ls_pcie_vusb_halt_ep_and_sync_ctx(slot, ep_index);
@@ -1081,18 +1074,16 @@ static void ls_pcie_vusb_epn_match(struct ls_pcie_vusb_slot *slot, struct ls_pci
 
         if (req->ep & USB_DIR_IN)
         {
-            printk("write remote ddr, actual_len = %d\n", actual_len);
+            ls_pcie_vusb_hex_dump("vusb IN req->data:", req->data, actual_len);
             /* DMA write to host buffer */
             dma_ret = ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)cpu_buf_addr, (phys_addr_t)req->data_dma, actual_len);
         }
         else
         {
-            /* DMA read from host buffer, TODO: 读实际的大小  */
-            printk("read remote ddr, actual_len = %d\n", actual_len);
+            /* DMA read from host buffer */
             dma_ret = ls_pcie_vusb_read_remote_mem(vusb, (phys_addr_t)cpu_buf_addr, (phys_addr_t)req->data_dma, actual_len);
             if (!dma_ret && req->data && actual_len)
-                ls_pcie_vusb_hex_dump("ep match OUT req->data:", req->data,
-                                      actual_len);
+                ls_pcie_vusb_hex_dump("vusb OUT req->data:", req->data, actual_len);
         }
 
         /* transfer event trb prepare */
@@ -1106,7 +1097,6 @@ static void ls_pcie_vusb_epn_match(struct ls_pcie_vusb_slot *slot, struct ls_pci
             req->actual = 0;
             isp = false;
         } else if (actual_len < cpu_buf_len && isp) {
-            printk("COMP_SHORT_PACKET, actual_len = %d, cpu_buf_len = %d\n", actual_len, cpu_buf_len);
             token->trb.field[2] = COMP_CODE(COMP_SHORT_PACKET);
             req->actual = actual_len;
         } else {
@@ -1117,7 +1107,7 @@ static void ls_pcie_vusb_epn_match(struct ls_pcie_vusb_slot *slot, struct ls_pci
         if (!dma_ret)
             token->trb.field[2] |= cpu_buf_len - actual_len;
 
-        printk("token->trb.field[2] = %d\n", token->trb.field[2]);
+        printk("token->trb.field[2] = 0x%x\n", token->trb.field[2]);
 
         if (ioc || isp || dma_ret)
         {

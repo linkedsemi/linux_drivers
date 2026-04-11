@@ -43,6 +43,15 @@ static int vhub_ep_submit_prepared(struct ls_pcie_vhub_req *vhub_req)
 	struct usb_request *req = &vhub_req->req;
 	struct ls_pcie_vusb_ep_req *ep_req = &vhub_req->ep_req;
 
+    if (req->length && req->buf) {
+        if (vhub_ep->dir) {
+            vhub_req_hex_dump(vhub_ep->ep.name, "udc in ep submit", req->buf, req->length);
+        }
+        else {
+            printk("udc out ep submit\n");
+        }
+    }
+
 	ep_req->addr = vhub_ep->dev->addr;
 	ep_req->ep = vhub_ep->ep.address;
 	ep_req->actual = 0;
@@ -85,7 +94,6 @@ static void vhub_ep_try_submit_next(struct ls_pcie_vhub_ep *vhub_ep)
 	spin_unlock(&dev->lock);
 
 	struct usb_request *req = &n->req;
-
 
     printk("vhub_ep_try_submit_next = %d!!\n", req->length);
 
@@ -438,20 +446,7 @@ int ls_pcie_vhub_epn_queue(struct usb_ep *ep, struct usb_request *req, gfp_t gfp
     req->status = -EINPROGRESS;
     req->actual = 0;
 
-    if (!kick && req->length && req->buf) {
-        const char *tag = vhub_ep->dir ? "IN req->buf(queued)"
-                                       : "OUT req->buf(queued)";
-
-        vhub_req_hex_dump(ep->name, tag, req->buf, req->length);
-    }
-
     if (kick) {
-        if (req->length && req->buf) {
-            const char *tag = vhub_ep->dir ? "IN req->buf"
-                                           : "OUT req->buf(pre-dma)";
-
-            vhub_req_hex_dump(ep->name, tag, req->buf, req->length);
-        }
         ret = vhub_ep_submit_prepared(vhub_req);
         if (ret) {
             spin_lock(&vhub_dev->lock);

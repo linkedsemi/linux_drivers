@@ -5,9 +5,11 @@
 
 set -euo pipefail
 
+# --------------------------
+# 参数检查
+# --------------------------
 if [ $# -lt 2 ]; then
     echo "用法: $0 <UDC_NAME> <BACKING_FILE>"
-    echo "示例: $0 36100000.usb /root/udisk.img"
     echo "示例: $0 'pcie-vhub:p1' /home/root/udisk.img"
     echo
     echo "可用 UDC 列表："
@@ -16,25 +18,30 @@ if [ $# -lt 2 ]; then
 fi
 
 UDC_NAME="$1"
-# 相对路径按「路径里目录分量」解析为绝对路径，避免工作目录与预期不一致时内核打不开 file
+
+# 解析 backing file 为绝对路径（避免内核找不到）
 case "$2" in
-/*) BACKING_FILE="$2" ;;
-*) BACKING_FILE="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")" ;;
+    /*) BACKING_FILE="$2" ;;
+    *)  BACKING_FILE="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")" ;;
 esac
 
 CONFIGFS_HOME="/sys/kernel/config/usb_gadget"
 GADGET_NAME="g_msc_${UDC_NAME##*:}"
 
 echo "--- 开始配置 USB MSC Gadget ---"
-echo "UDC: ${UDC_NAME}"
-echo "Backing file (resolved): ${BACKING_FILE}"
-echo "Gadget name: ${GADGET_NAME}"
+echo "UDC:            ${UDC_NAME}"
+echo "Backing file:   ${BACKING_FILE}"
+echo "Gadget name:    ${GADGET_NAME}"
+echo "Image format:   16MB FAT16"
 
+# --------------------------
+# 创建 16MB FAT16 backing file（高兼容）
+# --------------------------
 if [ ! -f "${BACKING_FILE}" ]; then
-    echo "Backing file 不存在，创建 64MB 镜像..."
+    echo "Backing file 不存在，创建 16MB FAT16 镜像..."
     mkdir -p "$(dirname "${BACKING_FILE}")"
-    dd if=/dev/zero of="${BACKING_FILE}" bs=1M count=64
-    mkfs.vfat -I -F 32 "${BACKING_FILE}"
+    dd if=/dev/zero of="${BACKING_FILE}" bs=1M count=16
+    mkfs.vfat -I -F 16 "${BACKING_FILE}"
 fi
 
 if [ ! -r "${BACKING_FILE}" ]; then
@@ -42,21 +49,26 @@ if [ ! -r "${BACKING_FILE}" ]; then
     exit 1
 fi
 
+# --------------------------
+# 清理旧 Gadget（如果存在）
+# --------------------------
 cd "${CONFIGFS_HOME}"
 
 if [ -d "${GADGET_NAME}" ]; then
     echo "发现旧 Gadget，正在清理..."
-    if [ -f "${GADGET_NAME}/UDC" ]; then
-        echo "" > "${GADGET_NAME}/UDC" 2>/dev/null || true
-    fi
-    rm -f "${GADGET_NAME}/configs/c.1/mass_storage.usb0" 2>/dev/null || true
-    rmdir "${GADGET_NAME}/configs/c.1/strings/0x409" 2>/dev/null || true
-    rmdir "${GADGET_NAME}/configs/c.1" 2>/dev/null || true
-    rmdir "${GADGET_NAME}/functions/mass_storage.usb0" 2>/dev/null || true
-    rmdir "${GADGET_NAME}/strings/0x409" 2>/dev/null || true
-    rmdir "${GADGET_NAME}" 2>/dev/null || true
+    [ -f "${GADGET_NAME}/UDC" ] && echo "" > "${GADGET_NAME}/UDC" 2>/dev/null || true
+
+    rm -f  "${GADGET_NAME}/configs/c.1/mass_storage.usb0" 2>/dev/null || true
+    rmdir    "${GADGET_NAME}/configs/c.1/strings/0x409" 2>/dev/null || true
+    rmdir    "${GADGET_NAME}/configs/c.1" 2>/dev/null || true
+    rmdir    "${GADGET_NAME}/functions/mass_storage.usb0" 2>/dev/null || true
+    rmdir    "${GADGET_NAME}/strings/0x409" 2>/dev/null || true
+    rmdir    "${GADGET_NAME}" 2>/dev/null || true
 fi
 
+# --------------------------
+# 创建 Gadget
+# --------------------------
 mkdir -p "${GADGET_NAME}"
 cd "${GADGET_NAME}"
 
@@ -65,11 +77,17 @@ echo 0x0104 > idProduct
 echo 0x0100 > bcdDevice
 echo 0x0200 > bcdUSB
 
+# --------------------------
+# 设备字符串
+# --------------------------
 mkdir -p strings/0x409
-echo "12345678" > strings/0x409/serialnumber
-echo "linkedsemi" > strings/0x409/manufacturer
+echo "12345678"         > strings/0x409/serialnumber
+echo "linkedsemi"      > strings/0x409/manufacturer
 echo "USB Mass Storage" > strings/0x409/product
 
+# --------------------------
+# Mass Storage Function
+# --------------------------
 mkdir -p functions/mass_storage.usb0
 
 echo 1 > functions/mass_storage.usb0/stall
@@ -78,13 +96,20 @@ echo 0 > functions/mass_storage.usb0/lun.0/ro
 echo 1 > functions/mass_storage.usb0/lun.0/removable
 echo "${BACKING_FILE}" > functions/mass_storage.usb0/lun.0/file
 
+# --------------------------
+# Config
+# --------------------------
 mkdir -p configs/c.1/strings/0x409
 echo "Config 1: Mass Storage" > configs/c.1/strings/0x409/configuration
 echo 250 > configs/c.1/MaxPower
 
 ln -sfn "$(pwd)/functions/mass_storage.usb0" configs/c.1/mass_storage.usb0
 
+# --------------------------
+# 绑定 UDC
+# --------------------------
 echo "尝试绑定到 UDC: ${UDC_NAME}..."
+
 if [ ! -e "/sys/class/udc/${UDC_NAME}" ]; then
     echo "错误：找不到 UDC [${UDC_NAME}]" >&2
     echo "可用 UDC 列表："
@@ -92,10 +117,6 @@ if [ ! -e "/sys/class/udc/${UDC_NAME}" ]; then
     exit 1
 fi
 
-if [ ! -w UDC ]; then
-    echo "错误：当前目录下没有可写的 UDC 属性（是否仍在 ${CONFIGFS_HOME}/${GADGET_NAME}？）" >&2
-    exit 1
-fi
-
 echo "${UDC_NAME}" > UDC
-echo "成功！USB U 盘设备已上线。"
+
+echo "✅ 成功！16MB FAT16 USB U 盘已上线。"
