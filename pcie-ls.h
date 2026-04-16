@@ -23,7 +23,9 @@
 #include "dw-edma-core.h"
 
 #define LS_PCIE_MAX_FUNC 8
-
+#define MSI_ADDR_LOW_OFFSET 0x74
+#define MSI_ADDR_HIGH_OFFSET 0x78
+#define MSI_DATA_OFFSET 0x7c
 enum cbuf_incr_type {
     CBUF_INCR_0 = 0,
     CBUF_INCR_4 = 1,
@@ -42,16 +44,21 @@ enum cbuf_incr_type {
 
 #define CBUF_INCR_SIZE(incr) (2U << (incr))
 
+struct ls_pcie;
+typedef void (*msi_en_cb_t)(struct ls_pcie *,u8 func_no,u8 en,void *param);
 struct ls_pcie {
     struct dw_pcie pci;
     struct regmap *pipesys_cfg;
     struct clk *pcie_clk;
-    void (*cfg_msi_en_callback[LS_PCIE_MAX_FUNC])(struct ls_pcie *,u8 func_no,u8 en);
+    msi_en_cb_t cfg_msi_en_callback[LS_PCIE_MAX_FUNC];
+    void *cfg_msi_en_param[LS_PCIE_MAX_FUNC];
     u16 pipe_cfg0,pipe_cfg1,pipe_cfg2;
     u8 rom_bar_atu[LS_PCIE_MAX_FUNC];
     u8 msgd_ib_atu;
+    u8 cfg_msi_en_int_status;
+    u8 link_req_rst_not_status;
 };
-void ls_pcie_set_msi_en_callback(struct ls_pcie *pcie,u8 func_no,void (*cb)(struct ls_pcie *,u8,u8));
+void ls_pcie_set_msi_en_callback(struct ls_pcie *pcie,u8 func_no,msi_en_cb_t cb,void *param);
 struct reserved_mem *ls_get_reserved_mem_by_name(struct device *dev,const char *name);
 struct dma_chan *ls_pcie_request_dma_chan(struct ls_pcie *priv, bool write);
 void ls_pcie_dma_release_chan(struct dma_chan *chan);
