@@ -366,7 +366,7 @@ static long ls_pcie_mctp_ioctl(struct file *file,unsigned int cmd,unsigned long 
     struct ls_pcie_mctp_client *client = file->private_data;
     struct ls_pcie_mctp *priv = client->priv;
     void __user *userbuf = (void __user *)arg;
-    int ret;
+    int ret = 0;
 	switch (cmd) {
 	case ASPEED_MCTP_IOCTL_FILTER_EID:
 		ret = ls_mctp_filter_eid(priv, userbuf);
@@ -420,7 +420,7 @@ static long ls_pcie_mctp_ioctl(struct file *file,unsigned int cmd,unsigned long 
 		dev_err(priv->dev, "Command not found\n");
 		ret = -ENOTTY;
 	}
-    return 0;
+    return ret;
 }
 
 static __poll_t ls_pcie_mctp_poll(struct file *file,struct poll_table_struct *pt)
