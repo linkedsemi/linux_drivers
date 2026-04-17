@@ -29,6 +29,7 @@
 #define MCTP_RX_DATA0_LENGTH_MASK GENMASK(9,0)
 #define MCTP_RX_FIFO_DATA1_OFFSET 0x48
 #define MCTP_RX_FIFO_INT_OFFSET 0x4c
+#define MCTP_RX_FIFO_INT_STT_MASK GENMASK(20,18)
 #define MCTP_RX_FIFO_FULL_INT_MASK BIT(12)
 #define MCTP_RX_FIFO_EMPTY_INT_MASK BIT(13)
 #define MCTP_RX_FIFO_WARN_LEVEL_INT_MASK BIT(14)
@@ -479,21 +480,21 @@ static irqreturn_t ls_pcie_mctp_irq(int irq, void *arg)
 {
     struct ls_pcie_mctp *priv = arg;
     struct ls_pcie *pcie = priv->pcie;
-    u32 int_stat;
+    u32 int_reg;
     unsigned long flags;
     irqreturn_t ret = IRQ_NONE;
     while(1)
     {
-        int err = regmap_read(pcie->pipesys_cfg,priv->rx_reg_offset+MCTP_RX_FIFO_INT_OFFSET,&int_stat);
+        int err = regmap_read(pcie->pipesys_cfg,priv->rx_reg_offset+MCTP_RX_FIFO_INT_OFFSET,&int_reg);
         BUG_ON(err);
-        if(int_stat == 0)
+        if((int_reg & MCTP_RX_FIFO_INT_STT_MASK) == 0)
         {
             break;
         }
-        dev_info(priv->dev, "MCTP IRQ: int_stat=0x%x\n", int_stat);
+        dev_info(priv->dev, "MCTP IRQ: int_reg=0x%x\n", int_reg);
         ret = IRQ_HANDLED;
-        if(int_stat & MCTP_RX_FIFO_WARN_LEVEL_INT_MASK){
-            u8 fifo_lvl = int_stat & MCTP_RX_FIFO_LEVEL_MASK;
+        if(int_reg & MCTP_RX_FIFO_WARN_LEVEL_INT_MASK){
+            u8 fifo_lvl = int_reg & MCTP_RX_FIFO_LEVEL_MASK;
             while(fifo_lvl--)
             {
                 u16 length;
