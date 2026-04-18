@@ -30,6 +30,9 @@
 #define MCTP_RX_FIFO_DATA1_OFFSET 0x48
 #define MCTP_RX_FIFO_INT_OFFSET 0x4c
 #define MCTP_RX_FIFO_INT_STT_MASK GENMASK(20,18)
+#define MCTP_RX_FIFO_FULL_INT_STT_BIT BIT(18)
+#define MCTP_RX_FIFO_EMPTY_INT_STT_BIT BIT(19)
+#define MCTP_RX_FIFO_WARN_LEVEL_INT_STT_BIT BIT(20)
 #define MCTP_RX_FIFO_FULL_INT_MASK BIT(12)
 #define MCTP_RX_FIFO_EMPTY_INT_MASK BIT(13)
 #define MCTP_RX_FIFO_WARN_LEVEL_INT_MASK BIT(14)
@@ -493,7 +496,7 @@ static irqreturn_t ls_pcie_mctp_irq(int irq, void *arg)
         }
         dev_info(priv->dev, "MCTP IRQ: int_reg=0x%x\n", int_reg);
         ret = IRQ_HANDLED;
-        if(int_reg & MCTP_RX_FIFO_WARN_LEVEL_INT_MASK){
+        if(int_reg & MCTP_RX_FIFO_WARN_LEVEL_INT_STT_BIT){
             u8 fifo_lvl = int_reg & MCTP_RX_FIFO_LEVEL_MASK;
             while(fifo_lvl--)
             {
@@ -510,6 +513,8 @@ static irqreturn_t ls_pcie_mctp_irq(int irq, void *arg)
                 dma_sync_single_for_cpu(pcie->pci.dev, priv->rx_dma_handle + priv->rx_idx*CBUF_INCR_SIZE(RX_CBUF_INCR),
                         CBUF_INCR_SIZE(RX_CBUF_INCR), DMA_FROM_DEVICE);
                 memcpy(&rx_pkt->hdr[2], priv->rx_circular_buffer + priv->rx_idx*CBUF_INCR_SIZE(RX_CBUF_INCR), length);
+                dma_sync_single_for_device(pcie->pci.dev, priv->rx_dma_handle + priv->rx_idx*CBUF_INCR_SIZE(RX_CBUF_INCR),
+                        CBUF_INCR_SIZE(RX_CBUF_INCR), DMA_FROM_DEVICE);
                 priv->rx_idx = (priv->rx_idx + 1) % priv->rx_ring_count;
                 struct ls_pcie_mctp_client *client;
                 print_rx_pkt(priv->dev, rx_pkt);
