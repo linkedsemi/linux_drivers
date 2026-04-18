@@ -504,10 +504,12 @@ static irqreturn_t ls_pcie_mctp_irq(int irq, void *arg)
                 struct mctp_pcie_rx_packet *rx_pkt = list_first_entry(&priv->rx_packet_free_list, struct mctp_pcie_rx_packet, head);
                 BUG_ON(!rx_pkt);
                 err = regmap_read(pcie->pipesys_cfg, priv->rx_reg_offset + MCTP_RX_FIFO_DATA0_OFFSET, &rx_pkt->hdr[0]);
-                length = 4*(rx_pkt->hdr[0] & MCTP_RX_DATA0_LENGTH_MASK) + 8;
                 BUG_ON(err);
+                rx_pkt->hdr[0] = be32_to_cpu(rx_pkt->hdr[0]);
+                length = 4*(rx_pkt->hdr[0] & MCTP_RX_DATA0_LENGTH_MASK) + 8;
                 err = regmap_read(pcie->pipesys_cfg, priv->rx_reg_offset + MCTP_RX_FIFO_DATA1_OFFSET, &rx_pkt->hdr[1]);
                 BUG_ON(err);
+                rx_pkt->hdr[1] = be32_to_cpu(rx_pkt->hdr[1]);
                 err = regmap_write(pcie->pipesys_cfg, priv->rx_reg_offset + MCTP_RX_FIFO_CTRL_OFFSET, MCTP_RX_FIFO_POP_BIT);
                 BUG_ON(err);
                 dma_sync_single_for_cpu(pcie->pci.dev, priv->rx_dma_handle + priv->rx_idx*CBUF_INCR_SIZE(RX_CBUF_INCR),
