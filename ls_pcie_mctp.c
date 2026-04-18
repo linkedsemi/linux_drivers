@@ -536,12 +536,14 @@ static irqreturn_t ls_pcie_mctp_irq(int irq, void *arg)
     return ret;
 }
 
+void dw_pcie_outbound_atu_type_set(struct dw_pcie *pci, int index, int type);
 void dw_pcie_outbound_atu_target_set(struct dw_pcie *pci, int index, u32 lower_target, u32 upper_target);
 static void mctp_pkt_tx(struct ls_pcie_mctp *priv, struct mctp_pcie_tx_packet *tx_pkt)
 {
+    //dw_pcie_outbound_atu_type_set(&priv->pcie->pci, priv->outbound_atu_idx, PCIE_ATU_TYPE_MSG); //set message routing subfield
     dw_pcie_outbound_atu_target_set(&priv->pcie->pci, priv->outbound_atu_idx, tx_pkt->hdr[3], tx_pkt->hdr[2]);
-    regmap_write(priv->pcie->pipesys_cfg, priv->tx_reg_offset + 4, tx_pkt->hdr[2]);
-    regmap_write(priv->pcie->pipesys_cfg, priv->tx_reg_offset, tx_pkt->hdr[3]);
+    // regmap_write(priv->pcie->pipesys_cfg, priv->tx_reg_offset + 4, tx_pkt->hdr[2]);
+    // regmap_write(priv->pcie->pipesys_cfg, priv->tx_reg_offset, tx_pkt->hdr[3]);
     ls_pcie_dma_read_write(priv->dma_write_chan, msgd_tx_addr, tx_pkt->payload_dma_addr, 
         tx_pkt->size, NULL, NULL, &priv->tx_completion, false);
 }
