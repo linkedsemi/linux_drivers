@@ -112,6 +112,7 @@ struct ls_pcie_mctp {
     u16 rx_ring_count;
     u16 rx_idx;
     u8 own_eid;
+    u8 outbound_atu_idx;
 };
 
 static int ls_pcie_mctp_open(struct inode *inode, struct file *file)
@@ -535,8 +536,10 @@ static irqreturn_t ls_pcie_mctp_irq(int irq, void *arg)
     return ret;
 }
 
+void dw_pcie_outbound_atu_target_set(struct dw_pcie *pci, int index, u32 lower_target, u32 upper_target);
 static void mctp_pkt_tx(struct ls_pcie_mctp *priv, struct mctp_pcie_tx_packet *tx_pkt)
 {
+    dw_pcie_outbound_atu_target_set(&priv->pcie->pci, priv->outbound_atu_idx, tx_pkt->hdr[3], tx_pkt->hdr[2]);
     regmap_write(priv->pcie->pipesys_cfg, priv->tx_reg_offset + 4, tx_pkt->hdr[2]);
     regmap_write(priv->pcie->pipesys_cfg, priv->tx_reg_offset, tx_pkt->hdr[3]);
     ls_pcie_dma_read_write(priv->dma_write_chan, msgd_tx_addr, tx_pkt->payload_dma_addr, 
@@ -677,11 +680,11 @@ static int ls_pcie_mctp_probe(struct platform_device *pdev)
     };
 
     ret = ls_pcie_set_outbound_atu(pcie, &atu);
-    if (ret) {
+    if (ret<0) {
         dev_err(&pdev->dev, "Failed to set MSGD outbound ATU\n");
         goto clear_ib_atu;
     }
-
+    priv->outbound_atu_idx = ret;
     priv->dma_write_chan = ls_pcie_request_dma_chan(pcie, true);
     if (!priv->dma_write_chan) {
         dev_err(&pdev->dev, "Failed to request DMA write channel\n");

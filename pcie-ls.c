@@ -331,7 +331,7 @@ int ls_pcie_set_outbound_atu(struct ls_pcie *pcie,struct dw_pcie_ob_atu_cfg *atu
     }
     set_bit(free_win, pci->ep.ob_window_map);
 	pci->ep.outbound_addr[free_win] = atu_cfg->cpu_addr;
-    return 0;
+    return free_win;
 }
 EXPORT_SYMBOL(ls_pcie_set_outbound_atu);
 
