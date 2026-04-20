@@ -289,8 +289,8 @@ int ls_pcie_set_msgd_inbound_atu(struct ls_pcie *pcie,u8 cbuf_incr,u32 cbuf_size
 {
     struct dw_pcie *pci = &pcie->pci;
     pcie->msgd_ib_atu = find_first_zero_bit(pci->ep.ib_window_map, pci->num_ib_windows);
-    dev_info(pci->dev, "Set inbound MSGD ATU: atu_win=%d, target_addr=0x%llx\n", pcie->msgd_ib_atu, target_addr);
-    u64 limit_addr = lower_32_bits(target_addr) + cbuf_size - 1;
+    u64 limit_addr = target_addr + cbuf_size - 1;
+    dev_info(pci->dev, "Set inbound MSGD ATU: atu_win=%d, target_addr=0x%llx, limit_addr=0x%llx\n", pcie->msgd_ib_atu, target_addr, limit_addr);
     int ret = ls_pcie_set_inbound_atu(pci,pcie->msgd_ib_atu,PCIE_ATU_TYPE_MSG,
         PCIE_IN_ATU_FUZZY_TYPE_MATCH_EN |PCIE_IN_ATU_SINGLE_ADDR_LOC_TRANS_EN | PCIE_IN_ATU_MSG_TYPE_MATCH_EN,0,
         limit_addr,target_addr,cbuf_incr);
