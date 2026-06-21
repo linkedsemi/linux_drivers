@@ -1,14 +1,12 @@
-#include <linux/dma-mapping.h>
 #include <linux/kernel.h>
-#include <linux/list.h>
 #include "vhub.h"
 
-int ls_vhub_ep_pool_init(struct ls_vhub_ep_pool *ep_pool, uint8_t ep_num)
+int ls_vhub_ep_pool_init(struct ls_vhub_ep_pool *ep_pool, u8 ep_num)
 {
     struct ls_vhub_ep *ep;
-    uint16_t map_idx;
-    uint8_t mirror = ep_pool->map_table_num >> 1;
-    uint8_t dir = 0;
+    u16 map_idx;
+    u8 mirror = ep_pool->map_table_num >> 1;
+    u8 dir = 0;
 
     ep_pool->ep_num = ep_num;
 
@@ -40,13 +38,13 @@ int ls_vhub_ep_pool_init(struct ls_vhub_ep_pool *ep_pool, uint8_t ep_num)
         ep_pool->map_table[map_idx].value = 0;
         /* ep bind map reg */
         ep->map = &ep_pool->map_table[map_idx];
-        printk("ep = %d, map_idx = %d, map = %px\n", i, map_idx, ep->map);
+        pr_debug("ep = %d, map_idx = %d, map = %px\n", i, map_idx, ep->map);
     }
 
     return 0;
 }
 
-struct ls_vhub_ep *ls_vhub_ep_alloc(struct ls_vhub_ep_pool *ep_pool, uint8_t dir)
+struct ls_vhub_ep *ls_vhub_ep_alloc(struct ls_vhub_ep_pool *ep_pool, u8 dir)
 {
     for (int i = 2; i < ep_pool->ep_num; i++) {
         struct ls_vhub_ep *_ep = &ep_pool->eps[i];
