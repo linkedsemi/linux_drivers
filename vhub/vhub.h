@@ -16,7 +16,7 @@ void ls_vhub_dev_disconnect(struct ls_vhub_dev *dev);
 void ls_vhub_dev_suspend(struct ls_vhub_dev *dev);
 void ls_vhub_dev_resume(struct ls_vhub_dev *dev);
 
-int ls_vhub_ep_pool_init(struct ls_vhub_ep_pool *ep_pool, u8 ep_num);
+int ls_vhub_ep_pool_init(struct ls_vhub *vhub, u8 ep_num);
 struct ls_vhub_ep *ls_vhub_ep_alloc(struct ls_vhub_ep_pool *ep_pool, u8 dir);
 void ls_vhub_ep_free(struct ls_vhub_ep_pool *ep_pool, struct ls_vhub_ep *ep);
 
@@ -26,6 +26,7 @@ int ls_vhub_ep0_queue_req(struct ls_vhub_ep *ep0, struct ls_vhub_req *req);
 int ls_vhub_epn_queue_req(struct ls_vhub_ep *epn, struct ls_vhub_req *req);
 int ls_vhub_ep0_handle(struct ls_vhub *vhub, const union evt_buf *evt);
 int ls_vhub_epn_handle(struct ls_vhub *vhub, const union evt_buf *evt);
+int ls_vhub_epn_kick_transfer(struct ls_vhub_ep *epn);
 
 int ls_vhub_ep_enable(struct ls_vhub_ep *ep);
 int ls_vhub_ep_disable(struct ls_vhub_ep *ep);

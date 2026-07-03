@@ -1,3 +1,4 @@
+#include <linux/clk.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/platform_device.h>
@@ -78,14 +79,14 @@ static struct usb_hub_cfg_desc
 };
 
 static struct usb_hub_descriptor hub_desc = {
-    .bDescLength    = 9,
-    .bDescriptorType    = 0x29,
-    .bNbrPorts  = 5,  // 多少个 port，这里决定了 host 下发多少次 port set/get feat
-    .wHubCharacteristics    = 0xe0, /* 所有端口 统一供电、统一过流保护, 是 High-Speed Hub，TT think time 为 32 FS bit, 支持端口 LED 指示灯, 不是 compound device */
-    .bPwrOn2PwrGood = 0x32,
-    .bHubContrCurrent   = 64,
-    .u.hs.DeviceRemovable[0]    = 0, 
-    .u.hs.DeviceRemovable[1]    = 0xff,
+    .bDescLength            = 11,     // 修正：5端口的真实长度是 11 字节
+    .bDescriptorType        = 0x29,   
+    .bNbrPorts              = 5,      
+    .wHubCharacteristics    = 0x0000, // 修正：No power switching, 统一过流 (去除无效高位)
+    .bPwrOn2PwrGood         = 0x32,   
+    .bHubContrCurrent       = 0,      // 修正：如果不能改配置描述符，这里改 0 强行避开报错
+    .u.hs.DeviceRemovable[0] = 0x00,  
+    .u.hs.DeviceRemovable[1] = 0xff,  // 对应 PortPwrCtrlMask
 };
 
 static u8 vhub_str0[] = { 4, USB_DT_STRING, 0x09, 0x04 };
@@ -141,10 +142,8 @@ static int dwc3_dep_config(struct ls_vhub *vhub, u8 phy_ep_idx, const struct dep
     return dwc3_dep_command(vhub, phy_ep_idx, &cmd, param);
 }
 
-// 封装一些对底层寄存器操作的函数
 static int dwc3_ep_config(struct ls_vhub *vhub, u8 ep_number, const struct usb_endpoint_descriptor *desc, u8 config_action)
 {
-    // 奇数为 IN 端点，偶数为 OUT 端点
     u8 ep_dir = ep_number & 0x1;
     int ret;
     struct dep_command_param cmd_param;
@@ -166,7 +165,6 @@ static int dwc3_ep_config(struct ls_vhub *vhub, u8 ep_number, const struct usb_e
                            DWC3_DEPCFG_EP_NUMBER(ep_number) |
                            DWC3_DEPCFG_BINTERVAL_M1(min_t(u8, desc->bInterval - 1, 13));
         cmd_param.param2 = 0;
-        ret = dwc3_dep_config(vhub, ep_number, &cmd_param);
     }
     else
     {
@@ -175,14 +173,15 @@ static int dwc3_ep_config(struct ls_vhub *vhub, u8 ep_number, const struct usb_e
                            DWC3_DEPCFG_MAX_PACKET_SIZE(mps) |
                            DWC3_DEPCFG_ACTION(config_action) |
                            DWC3_DEPCFG_FIFO_NUMBER(ep_number >> 1);
+
         cmd_param.param1 = DWC3_DEPCFG_XFER_COMPLETE_EN |
                            DWC3_DEPCFG_XFER_IN_PROGRESS_EN |
                            DWC3_DEPCFG_XFER_NOT_READY_EN |
                            DWC3_DEPCFG_STREAM_EVENT_EN |
                            DWC3_DEPCFG_EP_NUMBER(ep_number);
         cmd_param.param2 = 0;
-        ret = dwc3_dep_config(vhub, ep_number, &cmd_param);
     }
+    ret = dwc3_dep_config(vhub, ep_number, &cmd_param);
     vhub_writel(vhub->regs, DWC3_DALEPENA, vhub_readl(vhub->regs, DWC3_DALEPENA) | (1 << ep_number));
 
     return ret;
@@ -198,20 +197,21 @@ static int dwc3_ep_set_xfer_resource(struct ls_vhub *vhub, u8 phy_ep_idx)
     return dwc3_dep_command(vhub, phy_ep_idx, &cmd, &param);
 }
 
-/*
- * Set resource_index=0 to reset all endpoints' resources allocation. Do this as
- * part of the power-on/soft-reset initialization.
- *
- * Set resource_index=2 to reset only non-control endpoints' resources. Do this
- * on receiving the SET_CONFIGURATION request or hibernation resume.
-*/
 static int dwc3_dep_start_config(struct ls_vhub *vhub, u8 XferRscIdx)
 {
-    u32 cmd = DWC3_DEPCMD_DEPSTARTCFG | DWC3_DEPCMD_CMDACT |
-                   DWC3_DEPCMD_PARAM(XferRscIdx);
+    int ret;
+    u32 cmd = DWC3_DEPCMD_DEPSTARTCFG | DWC3_DEPCMD_CMDACT | DWC3_DEPCMD_PARAM(XferRscIdx);
     struct dep_command_param param = {0};
 
-    return dwc3_dep_command(vhub, 0, &cmd, &param);
+    ret = dwc3_dep_command(vhub, 0, &cmd, &param);
+    if (ret)
+        return ret;
+
+    for (int i = XferRscIdx; i < DWC3_NUM_EPS(vhub->hwparams.hwparams3); i++) {
+        vhub->ep_pool.eps[i].resource = 0;
+    }
+
+    return 0;
 }
 
 void ls_vhub_ep_prepare_trb(struct dwc3_trb *trb, dma_addr_t buf_ptr, u32 size,
@@ -228,7 +228,7 @@ void ls_vhub_ep_prepare_trb(struct dwc3_trb *trb, dma_addr_t buf_ptr, u32 size,
         trb->ctrl |= (DWC3_TRB_CTRL_IOC | DWC3_TRB_CTRL_LST);
 }
 
-static int ls_vhub_ep_dep_set_stall(struct ls_vhub_ep *ep)
+static int ls_vhub_ep_set_stall(struct ls_vhub_ep *ep)
 {
     u32 cmd = DWC3_DEPCMD_SETSTALL | DWC3_DEPCMD_CMDACT;
     struct dep_command_param param = {0};
@@ -236,12 +236,75 @@ static int ls_vhub_ep_dep_set_stall(struct ls_vhub_ep *ep)
     return dwc3_dep_command(ep->vhub, ep->number, &cmd, &param);
 }
 
-static int ls_vhub_ep_dep_clear_stall(struct ls_vhub_ep *ep)
+static int ls_vhub_ep_clear_stall(struct ls_vhub_ep *ep)
 {
     u32 cmd = DWC3_DEPCMD_CLEARSTALL | DWC3_DEPCMD_CMDACT;
     struct dep_command_param param = {0};
 
     return dwc3_dep_command(ep->vhub, ep->number, &cmd, &param);
+}
+
+/*
+             8字节宽度
+start   ->  |--------|
+            |--------|
+            |--------|
+            |--------|
+            |--------|
+            |--------|
+            |--------|
+            |--------|
+            |--------|
+            |--------|
+            |--------|
+            |--------|
+    什么策略去分配？
+*/
+
+static int ls_vhub_txfifo_ram_depth(struct ls_vhub *vhub)
+{
+    int ram_depth;
+    bool single_port;
+
+    single_port = DWC3_HWPARAMS1_SPRAM_TYPE(vhub->hwparams.hwparams1);
+
+    ram_depth = single_port ?
+        DWC3_HWPARAMS6_RAM0_DEPTH(vhub->hwparams.hwparams6) :
+        DWC3_HWPARAMS7_RAM1_DEPTH(vhub->hwparams.hwparams7);
+
+    if (single_port) {
+        u32 reg = vhub_readl(vhub->regs, DWC3_GTXFIFOSIZ(0));
+        u32 fifo_base = DWC3_GTXFIFOSIZ_TXFSTADDR(reg);
+
+        ram_depth -= (fifo_base >> 16);
+    }
+
+    return ram_depth;
+}
+
+static int ls_vhub_ep_txfifo_resize(struct ls_vhub_ep *ep)
+{
+    if (ep->ctrl) {
+        return 0;
+    }
+
+    struct ls_vhub *vhub = ep->vhub;
+    u32 fifo_info = vhub_readl(vhub->regs, DWC3_GTXFIFOSIZ(ep->number >> 1));
+    u16 depth = DWC3_GTXFIFOSIZ_DEPTH(fifo_info);
+    u32 start_addr = DWC3_GTXFIFOSIZ_TXFSTADDR(fifo_info);
+
+    u32 mdwidth = DWC3_HWPARAMS0_MDWIDTH(vhub->hwparams.hwparams0);
+    u32 word_bytes = mdwidth / 8;
+    u32 words_per_512 = 512 / word_bytes;
+
+    u16 new_depth = ALIGN_DOWN(depth, words_per_512);
+
+    if (WARN_ON(new_depth < words_per_512))
+        return -EINVAL;
+
+    vhub_writel(vhub->regs, DWC3_GTXFIFOSIZ(ep->number >> 1), start_addr | new_depth);
+
+    return 0;
 }
 
 int ls_vhub_ep_start_transfer(struct ls_vhub_ep *ep, u8 phy_ep_idx, dma_addr_t trb, u16 stream_id)
@@ -265,9 +328,15 @@ int ls_vhub_ep_start_transfer(struct ls_vhub_ep *ep, u8 phy_ep_idx, dma_addr_t t
 
 static int __ls_vhub_ep_enable(struct ls_vhub *vhub, struct ls_vhub_ep *ep, u8 action)
 {
-    int ret = -1;
+    int ret;
     const struct usb_endpoint_descriptor *desc = ep->endpoint.desc;
+
     dev_dbg(&vhub->pdev->dev, "Enabling endpoint %d, max packet size: %d, type = %d, bInterval = %d\n", ep->number, le16_to_cpu(desc->wMaxPacketSize), usb_endpoint_type(desc), desc->bInterval);
+    /* fifo resize */
+    if (ls_vhub_ep_txfifo_resize(ep) != 0) {
+        dev_dbg(&vhub->pdev->dev, "endpoint[%d] resize fail!!\n", ep->number);
+    }
+
     ret = dwc3_ep_config(vhub, ep->number, desc, action);
 
     if (!ret && !ep->resource) {
@@ -409,9 +478,9 @@ static void dwc3_dev_event_connect_done(struct ls_vhub *vhub)
     u8 speed = reg & DWC3_DSTS_CONNECTSPD;
 
     if (speed != DWC3_DSTS_HIGHSPEED)
-        dev_dbg(&vhub->pdev->dev, "dwc3 unexpected USB2 speed: 0x%x\n", speed);
+        vhub_dbg_vhub(vhub, "unexpected USB2 speed: 0x%x\n", speed);
     else
-        dev_dbg(&vhub->pdev->dev, "dwc3 connected at high-speed\n");
+        vhub_dbg_vhub(vhub, "connected at high-speed\n");
 
     vhub->common_ep0.out->endpoint.maxpacket = 64;
     vhub->common_ep0.in->endpoint.maxpacket = 64;
@@ -423,39 +492,50 @@ static void dwc3_dev_event_link_status(struct ls_vhub *vhub, const union evt_buf
 
     switch (link_state) {
     case DWC3_LINK_STATE_U0:
-        dev_dbg(&vhub->pdev->dev, "dwc3 link state: U0/ON\n");
-        break;
-    case DWC3_LINK_STATE_U1:
-        dev_dbg(&vhub->pdev->dev, "dwc3 link state: U1\n");
-        break;
-    case DWC3_LINK_STATE_U2:
-        dev_dbg(&vhub->pdev->dev, "dwc3 link state: U2/SLEEP\n");
+        vhub_dbg_vhub(vhub, "link state: U0/ON\n");
+        ls_vhub_resume_ports(vhub);
         break;
     case DWC3_LINK_STATE_U3:
-        dev_dbg(&vhub->pdev->dev, "dwc3 link state: U3/SUSPEND\n");
-        break;
-    case DWC3_LINK_STATE_RESET:
-        dev_dbg(&vhub->pdev->dev, "dwc3 link state: RESET\n");
+        vhub_dbg_vhub(vhub, "link state: U3/SUSPEND\n");
+        ls_vhub_suspend_ports(vhub);
         break;
     case DWC3_LINK_STATE_RESUME:
-        dev_dbg(&vhub->pdev->dev, "dwc3 link state: RESUME\n");
+        vhub_dbg_vhub(vhub, "link state: RESUME\n");
+        ls_vhub_resume_ports(vhub);
+        break;
+    case DWC3_LINK_STATE_RESET:
+        vhub_dbg_vhub(vhub, "link state: RESET\n");
+        break;
+    case DWC3_LINK_STATE_U1:    /* USB3 only, for USB2-only controller this won't appear */
+        vhub_dbg_vhub(vhub, "link state: U1\n");
+        break;
+    case DWC3_LINK_STATE_U2:    /* USB3 only, for USB2-only controller this won't appear */
+        vhub_dbg_vhub(vhub, "link state: U2/SLEEP\n");
         break;
     default:
-        dev_dbg(&vhub->pdev->dev, "dwc3 link state: 0x%x\n", link_state);
+        vhub_dbg_vhub(vhub, "link state: 0x%x\n", link_state);
         break;
     }
+}
+
+static void dwc3_dev_event_disconnect(struct ls_vhub *vhub)
+{
+    vhub->address = 0;
+    vhub->addr0_dev = NULL;
+    vhub->suspended = false;
+
+    ls_vhub_disconnect_ports(vhub);
+    ls_vhub_reset_addressed_eps(vhub);
+    ls_vhub_restart_common_ep0(vhub);
+
+    vhub_dbg_vhub(vhub, "device event: DISCONNECT\n");
 }
 
 static void dwc3_dev_event(struct ls_vhub *vhub, const union evt_buf *evt)
 {
     switch (evt->devt.dev_evt_type) {
     case DWC3_DEVICE_EVENT_DISCONNECT:
-        vhub->address = 0;
-        vhub->addr0_dev = NULL;
-        vhub->suspended = false;
-        ls_vhub_disconnect_ports(vhub);
-        ls_vhub_reset_addressed_eps(vhub);
-        ls_vhub_restart_common_ep0(vhub);
+        dwc3_dev_event_disconnect(vhub);
         break;
     case DWC3_DEVICE_EVENT_RESET:
         dwc3_dev_event_reset(vhub);
@@ -465,37 +545,32 @@ static void dwc3_dev_event(struct ls_vhub *vhub, const union evt_buf *evt)
         break;
     case DWC3_DEVICE_EVENT_LINK_STATUS_CHANGE:
         dwc3_dev_event_link_status(vhub, evt);
-        if ((evt->devt.evt_info & DWC3_LINK_STATE_MASK) == DWC3_LINK_STATE_U3)
-            ls_vhub_suspend_ports(vhub);
-        else if ((evt->devt.evt_info & DWC3_LINK_STATE_MASK) == DWC3_LINK_STATE_U0 ||
-                 (evt->devt.evt_info & DWC3_LINK_STATE_MASK) == DWC3_LINK_STATE_RESUME)
-            ls_vhub_resume_ports(vhub);
         break;
     case DWC3_DEVICE_EVENT_WAKEUP:
         ls_vhub_resume_ports(vhub);
         break;
     case DWC3_DEVICE_EVENT_HIBER_REQ:
-        dev_dbg(&vhub->pdev->dev, "dwc3 dev event: hibernation request\n");
+        vhub_dbg_vhub(vhub, "device event: hibernation request\n");
         break;
     case DWC3_DEVICE_EVENT_SUSPEND:
-        dev_dbg(&vhub->pdev->dev, "dwc3 dev event: suspend\n");
+        vhub_dbg_vhub(vhub, "device event: suspend\n");
         if ((evt->devt.evt_info & DWC3_LINK_STATE_MASK) == DWC3_LINK_STATE_U3)
             ls_vhub_suspend_ports(vhub);
         break;
     case DWC3_DEVICE_EVENT_SOF:
         break;
     case DWC3_DEVICE_EVENT_ERRATIC_ERROR:
-        dev_dbg(&vhub->pdev->dev, "dwc3 dev event: erratic error\n");
+        vhub_dbg_vhub(vhub, "device event: erratic error\n");
         break;
     case DWC3_DEVICE_EVENT_CMD_CMPL:
-        dev_dbg(&vhub->pdev->dev, "dwc3 dev event: command complete\n");
+        vhub_dbg_vhub(vhub, "device event: command complete\n");
         break;
     case DWC3_DEVICE_EVENT_OVERFLOW:
-        dev_dbg(&vhub->pdev->dev, "dwc3 dev event: overflow\n");
+        vhub_dbg_vhub(vhub, "device event: overflow\n");
         break;
     default:
-        dev_dbg(&vhub->pdev->dev, "dwc3 dev event: unknown type %u info 0x%x\n",
-               evt->devt.dev_evt_type, evt->devt.evt_info);
+        vhub_dbg_vhub(vhub, "device event: unknown type %u info 0x%x\n",
+                       evt->devt.dev_evt_type, evt->devt.evt_info);
         break;
     }
 }
@@ -507,7 +582,9 @@ static void ls_vhub_ep0_req_complete(struct usb_ep *ep, struct usb_request *req)
 
 static void ls_vhub_ep1_req_complete(struct usb_ep *ep, struct usb_request *req)
 {
-    /* internel req, do nothing */
+    struct ls_vhub_ep *lep = container_of(ep, struct ls_vhub_ep, endpoint);
+
+    vhub_dbg_ep(lep, "ep1 req complete: actual = %d\n", req->actual);
 }
 
 static int ls_vhub_notify_port_change(struct ls_vhub *vhub, u8 port)
@@ -516,11 +593,21 @@ static int ls_vhub_notify_port_change(struct ls_vhub *vhub, u8 port)
     struct ls_vhub_ep *ep = vhub->epn.ep;
     struct ls_vhub_req *req = &vhub->epn.req;
 
+    /* ep1 not ready yet — port changes queued before endpoint init are harmless to drop */
+    if (!ep || !vhub->epn.buf)
+        return 0;
+
+    if (!list_empty(&req->node)) {
+        /* TODO: log error */
+        vhub_dbg_vhub(vhub, "notify port change don't complete: port = %d\n", port);
+        return 0;
+    }
+
     // bit map, bit0 is reserved, bit1 for port1, bit2 for port2, ...
     u8 value = 1 << (port + 1);
     memcpy(vhub->epn.buf, &value, 1);
 
-    dev_dbg(&vhub->pdev->dev, "notify port change: port = %d, value = 0x%x\n", port, value);
+    vhub_dbg_vhub(vhub, "notify port change: port = %d, value = 0x%x\n", port, value);
 
     req->request.buf = vhub->epn.buf;
     req->request.length = 1;
@@ -577,7 +664,7 @@ static int ls_vhub_dev_status(struct ls_vhub *vhub, u16 wLength)
 
 static int ls_vhub_feature(struct ls_vhub *vhub, u16 wIndex, u16 wValue, bool is_set)
 {
-    dev_dbg(&vhub->pdev->dev, "%s hub feature\n", is_set ? "set" : "clr");
+    vhub_dbg_vhub(vhub, "%s hub feature\n", is_set ? "set" : "clr");
     return 0;
 }
 
@@ -588,28 +675,30 @@ static int ls_vhub_get_desc(struct ls_vhub *vhub, u8 type, u16 wLength)
 
     switch (type) {
     case USB_DT_DEVICE:
-        dev_dbg(&vhub->pdev->dev, "USB_DT_DEVICE\n");
+        vhub_dbg_vhub(vhub, "GET_DESCRIPTOR: device\n");
         desc = &device_desc;
         desc_len = sizeof(device_desc);
         break;
     case USB_DT_CONFIG:
-    case USB_DT_OTHER_SPEED_CONFIG:
-        dev_dbg(&vhub->pdev->dev, "USB_DT_CONFIG\n");
+        vhub_dbg_vhub(vhub, "GET_DESCRIPTOR: config\n");
         desc = &hub_cfg_desc;
         desc_len = sizeof(hub_cfg_desc);
         break;
+    case USB_DT_OTHER_SPEED_CONFIG:
+        return -1;
+        break;
     case USB_DT_HUB:
-        dev_dbg(&vhub->pdev->dev, "USB_DT_HUB\n");
+        vhub_dbg_vhub(vhub, "GET_DESCRIPTOR: hub\n");
         desc = &hub_desc;
         desc_len = sizeof(hub_desc);
         break;
     case USB_DT_DEVICE_QUALIFIER:
-        dev_dbg(&vhub->pdev->dev, "USB_DT_DEVICE_QUALIFIER\n");
+        vhub_dbg_vhub(vhub, "GET_DESCRIPTOR: device qualifier\n");
         desc = &vhub_dev_qualifier;
         desc_len = sizeof (vhub_dev_qualifier);
         break;
     default:
-        dev_dbg(&vhub->pdev->dev, "unknown descriptor type\n");
+        vhub_dbg_vhub(vhub, "GET_DESCRIPTOR: unknown type %u\n", type);
         desc = NULL;
         desc_len = 0;
         break;
@@ -653,6 +742,7 @@ static int ls_vhub_set_address(struct ls_vhub *vhub, u16 address)
 {
     vhub->address = address & 0x7f;
 
+    dwc3_dep_start_config(vhub, 2);
     /* enable vhub self ep0 */
     ls_vhub_ep_enable(vhub->ep0.out);
     ls_vhub_ep_enable(vhub->ep0.in);
@@ -709,8 +799,7 @@ static int ls_vhub_std_req(struct ls_vhub *vhub, struct usb_ctrlrequest *setup)
             {
                 u8 cfg = vhub->epn.ep->enabled ? 1 : 0;
                 u16 len = MIN(wLength, (u16)1);
-                ls_vhub_ep0_replay(vhub, &cfg, len);
-                return 0;
+                return ls_vhub_ep0_replay(vhub, &cfg, len);
             }
         case USB_REQ_SET_CONFIGURATION:
             return ls_vhub_set_config(vhub, wValue);
@@ -725,13 +814,11 @@ static int ls_vhub_std_req(struct ls_vhub *vhub, struct usb_ctrlrequest *setup)
                 return ls_vhub_get_string(vhub, wValue & 0xff, wLength);
             }
             dev_dbg(&vhub->pdev->dev, "USB_REQ_GET_DESCRIPTOR type = %d\n", wValue >> 8);
-            return -1; // stall
+            return -ENOTSUPP; // stall
         case USB_REQ_GET_INTERFACE:
-            return -1;
+            return -ENOTSUPP;
         case USB_REQ_SET_INTERFACE:
-            if (wValue || wIndex)
-                return -1;
-            return -1;
+            return -ENOTSUPP;
         }
     }
 
@@ -747,7 +834,10 @@ static int ls_vhub_std_req(struct ls_vhub *vhub, struct usb_ctrlrequest *setup)
         case USB_REQ_GET_STATUS:
             return 0;
         case USB_REQ_SET_FEATURE:
+            vhub_dbg_vhub(vhub, "endpoint SET_FEATURE\n");
+            return 0;
         case USB_REQ_CLEAR_FEATURE:
+            vhub_dbg_vhub(vhub, "endpoint CLEAR_FEATURE\n");
             return 0;
         }
     }
@@ -867,7 +957,7 @@ static int ls_vhub_class_req(struct ls_vhub *vhub, struct usb_ctrlrequest *setup
     case GetHubDescriptor:
         {
             if (wValue != (USB_DT_HUB << 8))
-                return -1;
+                return -ENOTSUPP;
             u16 len = MIN(wLength, (u16)sizeof(hub_desc));
             return ls_vhub_ep0_replay(vhub, &hub_desc, len);
         }
@@ -878,7 +968,7 @@ static int ls_vhub_class_req(struct ls_vhub *vhub, struct usb_ctrlrequest *setup
             wValue == C_HUB_OVER_CURRENT)
             return 0;
         /* ep stall, xhci 4.10.2.1 stall error */
-        return -1;
+        return -ENOTSUPP;
     case SetPortFeature:
         {
             u8 port = wIndex & 0xf;
@@ -945,7 +1035,7 @@ static int ls_vhub_class_req(struct ls_vhub *vhub, struct usb_ctrlrequest *setup
     default:
         dev_err(&vhub->pdev->dev, "Unknown class request\n");
     }
-    return -1;
+    return -EOPNOTSUPP;
 }
 
 int ls_vhub_attach(struct ls_vhub *vhub, int port_idx)
@@ -967,10 +1057,10 @@ int ls_vhub_detach(struct ls_vhub *vhub, int port_idx)
 
 int ls_vhub_setup(struct ls_vhub *vhub, struct usb_ctrlrequest *ctrl)
 {
-    dev_dbg(&vhub->pdev->dev, "%s: bRequestType %02x, bRequest %02x, wValue %04x, wIndex %04x, wLength %04x\n",
-    __func__, ctrl->bRequestType, ctrl->bRequest,
-    le16_to_cpu(ctrl->wValue), le16_to_cpu(ctrl->wIndex),
-    le16_to_cpu(ctrl->wLength));
+    vhub_dbg_vhub(vhub, "%s: bRequestType %02x, bRequest %02x, wValue %04x, wIndex %04x, wLength %04x\n",
+                  __func__, ctrl->bRequestType, ctrl->bRequest,
+                  le16_to_cpu(ctrl->wValue), le16_to_cpu(ctrl->wIndex),
+                  le16_to_cpu(ctrl->wLength));
 
     /* analyze setup buffer */
     switch (ctrl->bRequestType & USB_TYPE_MASK) {
@@ -980,10 +1070,10 @@ int ls_vhub_setup(struct ls_vhub *vhub, struct usb_ctrlrequest *ctrl)
         return ls_vhub_class_req(vhub, ctrl);
     case USB_TYPE_VENDOR:
     default:
-        return -1;
+        dev_err(&vhub->pdev->dev, "Not supported setup request\n");
     }
 
-    return 0;
+    return -ENOTSUPP;
 }
 
 static void dwc3_endpoint_event(struct ls_vhub *vhub, const union evt_buf *evt)
@@ -1021,7 +1111,7 @@ static int ls_vhub_evt_thread(void *data)
 
         while (kfifo_get(&vhub->fifo, &event)) {
             evt = (union evt_buf *)&event;
-            dev_dbg(&vhub->pdev->dev, "event = 0x%x\n", event);
+            vhub_dbg_vhub(vhub, "event = 0x%x\n", event);
             spin_lock(&vhub->lock);
             if (EVT_IS_DEPEVT(evt)) {
                 dwc3_endpoint_event(vhub, evt);
@@ -1149,8 +1239,14 @@ static int ls_vhub_endpoint1_init(struct ls_vhub *vhub)
         return -ENOMEM;
     }
 
-    /* 8bytes */
-    buf = dma_alloc_coherent(&vhub->pdev->dev, 8, &buf_dma, GFP_KERNEL);
+    ep->trb = dma_alloc_coherent(&vhub->pdev->dev, sizeof(struct ls_vhub_ep_trb),
+                                 &ep->trb_dma, GFP_KERNEL);
+    if (!ep->trb) {
+        ls_vhub_ep_free(&vhub->ep_pool, ep);
+        return -ENOMEM;
+    }
+
+    buf = dma_alloc_coherent(&vhub->pdev->dev, 4096, &buf_dma, GFP_KERNEL);
     if (!buf) {
         dma_free_coherent(&vhub->pdev->dev, sizeof(struct ls_vhub_ep_trb),
                           ep->trb, ep->trb_dma);
@@ -1163,9 +1259,10 @@ static int ls_vhub_endpoint1_init(struct ls_vhub *vhub)
     vhub->epn.ep = ep;
     vhub->epn.buf = buf;
     vhub->epn.buf_dma = buf_dma;
-    vhub->epn.buf_len = 8;
+    vhub->epn.buf_len = 4096;
     vhub->epn.req.internel = true;
     vhub->epn.req.dir = true;
+    INIT_LIST_HEAD(&vhub->epn.req.node);
 
     return 0;
 }
@@ -1175,7 +1272,7 @@ void ls_vhub_ep_map(struct ls_vhub_ep *ep)
     union ls_vhub_ep_map ep_map = {0};
     ep_map.dev_addr = ep->dev ? ep->dev->address : ep->vhub->address;
     ep_map.ep_num = usb_endpoint_num(ep->endpoint.desc);
-
+    vhub_dbg_ep(ep, "ep map: dev_addr = %d, ep_num = %d\n", ep_map.dev_addr, ep_map.ep_num);
     /* write map reg */
     ep->map->value = ep_map.value;
 }
@@ -1198,7 +1295,7 @@ int ls_vhub_ep_disable(struct ls_vhub_ep *ep)
         return 0;
 
     if (ep->stall)
-        ls_vhub_ep_dep_clear_stall(ep);
+        ls_vhub_ep_clear_stall(ep);
 
     u32 reg = vhub_readl(vhub->regs, DWC3_DALEPENA);
     reg &= ~DWC3_DALEPENA_EP(ep->number);
@@ -1206,21 +1303,6 @@ int ls_vhub_ep_disable(struct ls_vhub_ep *ep)
     ep->enabled = 0;
 
     return 0;
-}
-
-static void ls_vhub_epn_trb_free_all(struct ls_vhub *vhub)
-{
-    for (int i = 2; i < vhub->ep_pool.ep_num; i++) {
-        struct ls_vhub_ep *ep = &vhub->ep_pool.eps[i];
-
-        if (ep->ctrl || !ep->trb)
-            continue;
-
-        dma_free_coherent(&vhub->pdev->dev, sizeof(struct ls_vhub_ep_trb),
-                          ep->trb, ep->trb_dma);
-        ep->trb = NULL;
-        ep->trb_dma = 0;
-    }
 }
 
 int ls_vhub_ep_stop_transfer(struct ls_vhub_ep *ep)
@@ -1251,14 +1333,6 @@ int ls_vhub_ep_stop_transfer(struct ls_vhub_ep *ep)
     return ret;
 }
 
-static void ls_vhub_ep_remove_req(struct ls_vhub_ep *ep, int status)
-{
-    while (!list_empty(&ep->req_list)) {
-        struct ls_vhub_req *req = next_request(&ep->req_list);
-        ls_vhub_ep_gadget_giveback(ep, req, status);
-    }
-}
-
 int ls_vhub_ep_set_halt(struct ls_vhub_ep *ep, u8 set)
 {
     int ret = 0;
@@ -1267,25 +1341,31 @@ int ls_vhub_ep_set_halt(struct ls_vhub_ep *ep, u8 set)
         if (!list_empty(&ep->req_list))
             return -EAGAIN;
 
-        ret = ls_vhub_ep_dep_set_stall(ep);
+        vhub_dbg_ep(ep, "set stall ep %d\n", ep->number);
+
+        ret = ls_vhub_ep_set_stall(ep);
         if (ret) {
             dev_err(&ep->vhub->pdev->dev, "failed to set STALL on %s\n", ep->name);
             return ret;
         }
         ep->stall = 1;
     } else {
-        if (ep->number <= 1) {
+        if (ep->ctrl) {
             ep->stall = 0;
             ep->wedge = 0;
             return 0;
         }
 
         ls_vhub_ep_stop_transfer(ep);
-        ls_vhub_ep_remove_req(ep, -EPIPE);
-        ret = ls_vhub_ep_dep_clear_stall(ep);
+        ret = ls_vhub_ep_clear_stall(ep);
         if (!ret) {
             ep->stall = 0;
             ep->wedge = 0;
+        }
+
+        if (ep->delay_start) {
+            ls_vhub_epn_kick_transfer(ep);
+            ep->delay_start = 0;
         }
     }
 
@@ -1420,39 +1500,88 @@ static int dwc3_phy_setup(struct ls_vhub *vhub)
 static int dwc3_phy_init(struct ls_vhub *vhub)
 {
     /* high-speed, slelect ulpi */
-    // vhub_writel(vhub->regs, DWC3_GUSB2PHYCFG(0), 0x40003817);
+    vhub_writel(vhub->regs, DWC3_GUSB2PHYCFG(0), 0x40003817);
+    // vhub_writel(vhub->regs, DWC3_GUSB2PHYCFG(0), 0x40002407); // utmi
 
-    /*
-        *(volatile u32 *)0x9600000c |= BIT(2);
-        *(volatile u32 *)0x96000000=0xf5;
-        *(volatile u32 *)0x96000004=0x301;
-    
-    */
-    vhub_writel(vhub->regs, DWC3_GUSB2PHYCFG(0), 0x40002407);
+    return 0;
+}
+
+static int dwc3_clk_setup(struct ls_vhub *vhub)
+{
+    int ret = 0;
+    /* zynq */
+    vhub->clk = devm_clk_get_optional(&vhub->pdev->dev, "vhub-clk");
+    ret = clk_prepare_enable(vhub->clk);
+    if (ret) {
+        dev_err(&vhub->pdev->dev, "Failed to enable vhub-clk, %d\n", ret);
+        return ret;
+    }
 
     return 0;
 }
 
 static int ls_vhub_controller_init(struct ls_vhub *vhub)
 {
+    /* setup usb clk */
+    dwc3_clk_setup(vhub);
     /* setup usb phy */
     dwc3_phy_setup(vhub);
-
+    /* cache hardware params */
     dwc3_hwparams_cache(vhub);
     /* soft reset */
     dwc3_core_soft_reset(vhub);
     /* init dwc3 phy reg */
     dwc3_phy_init(vhub);
 
+    /*
+     * DCFG: Device Configuration
+     *   DevSpd[2:0]   = 0    (HS)
+     *   DevAddr[9:3]  = 0
+     *   BIT(11)       = 1    (LPM_CAP, pre-2.90a)
+     *   NUMP[21:17]   = 4    (receive buffers)
+     *   BIT(22)       = 1    (LPM_CAP, >= 2.90a)
+     */
     vhub_writel(vhub->regs, DWC3_DCFG, 0x480800);
+
+    /*
+     * GUCTL: Global User Control
+     *   REFCLKPER[31:22] = 41    (24MHz refclk period in ns)
+     *   DTFT[8:0]        = 16    (device timeout: 16*256*8ns = 32us)
+     */
     vhub_writel(vhub->regs, DWC3_GUCTL, 0xa400010);
+
+    /*
+     * GCTL: Global Control
+     *   PWRDNSCALE[31:19] = 0x618
+     *   BIT(16)           = U2RSTECN
+     *   PRTCAPDIR[13:12]  = 2    (DEVICE)
+     *   BIT(9)
+     *   BIT(2)            = U2EXIT_LFPS
+     */
     vhub_writel(vhub->regs, DWC3_GCTL, 0x30C12204);
-    vhub_writel(vhub->regs, DWC3_DEVTEN, 0x1f);
+
+    /*
+     * DEVTEN: Device Event Enable
+     *   BIT(16) = 1
+     *   BIT(15) = 1
+     *   BIT(14) = 1
+     *   BIT(13) = 1
+     *   BIT(12) = 1  (VNDRDEVTSTRCVEDEN)
+     *   BIT(9)  = 1  (ERRTICERREN)
+     *   BIT(8)  = 1
+     *   BIT(6)  = 1  (U3L2L1SUSPEN)
+     *   BIT(5)  = 1  (HIBERNATIONREQEVTEN)
+     *   BIT(4)  = 1  (WKUPEVTEN)
+     *   BIT(3)  = 1  (ULSTCNGEN)
+     *   BIT(2)  = 1  (CONNECTDONEEN)
+     *   BIT(1)  = 1  (USBRSTEN)
+     *   BIT(0)  = 1  (DISCONNEVTEN)
+     */
+    vhub_writel(vhub->regs, DWC3_DEVTEN, 0x1F37F);
 
     dwc3_event_buffer_init(vhub);
-    // reset all endpoints
+    /* reset all endpoints */
     dwc3_dep_start_config(vhub, 0);
-
 
     return 0;
 }
@@ -1522,7 +1651,7 @@ static int ls_vhub_probe(struct platform_device *pdev)
     vhub->ep_pool.eps = devm_kzalloc(&pdev->dev, sizeof(struct ls_vhub_ep) * 32, GFP_KERNEL);
     vhub->ep_pool.map_table = vhub->regs + VHUB_EP_MAP_REGS_START - DWC3_GLOBALS_REGS_START;
     vhub->ep_pool.map_table_num = 30;
-    ls_vhub_ep_pool_init(&vhub->ep_pool, 32);
+    ls_vhub_ep_pool_init(vhub, 32);
 
     vhub->irq = platform_get_irq(pdev, 0);
     if (vhub->irq < 0) {
@@ -1556,7 +1685,7 @@ static void ls_vhub_remove(struct platform_device *pdev)
 {
     struct ls_vhub *vhub = platform_get_drvdata(pdev);
     device_remove_file(&pdev->dev, &dev_attr_debug_cmd);
-    dev_dbg(&vhub->pdev->dev, "ls_vhub_remove start!!\n");
+    vhub_dbg_vhub(vhub, "remove start\n");
 
     if (hw_base)
         iounmap(hw_base);
@@ -1580,13 +1709,13 @@ static void ls_vhub_remove(struct platform_device *pdev)
     dma_free_coherent(&vhub->pdev->dev, sizeof(struct ls_vhub_ep_trb), vhub->ep0.out->trb, vhub->ep0.out->trb_dma);
     dma_free_coherent(&vhub->pdev->dev, sizeof(struct ls_vhub_ep_trb), vhub->ep0.in->trb, vhub->ep0.in->trb_dma);
     dma_free_coherent(&vhub->pdev->dev, vhub->ep0.data_len, vhub->ep0.data, vhub->ep0.data_dma);
+    dma_free_coherent(&vhub->pdev->dev, sizeof(struct ls_vhub_ep_trb), vhub->epn.ep->trb, vhub->epn.ep->trb_dma);
     // 8. release vhub bounce dma buffer
     dma_free_coherent(&vhub->pdev->dev, 512, vhub->bounce, vhub->bounce_dma);
     // 9. release vhub ep1 dma buffer
     dma_free_coherent(&vhub->pdev->dev, vhub->epn.buf_len, vhub->epn.buf, vhub->epn.buf_dma);
-    ls_vhub_epn_trb_free_all(vhub);
 
-    dev_dbg(&vhub->pdev->dev, "ls_vhub_remove end!!\n");
+    vhub_dbg_vhub(vhub, "remove end\n");
 }
 
 static const struct of_device_id ls_vhub_match_table[] = {
@@ -1615,6 +1744,10 @@ static void __exit ls_vhub_exit(void)
 
 module_init(ls_vhub_init)
 module_exit(ls_vhub_exit)
+
+int ls_vhub_debug;
+module_param_named(vhub_debug, ls_vhub_debug, int, 0644);
+MODULE_PARM_DESC(vhub_debug, "Enable verbose ls-vhub logs (0=off, 1=on)");
 
 MODULE_DEVICE_TABLE(of, ls_vhub_match_table);
 MODULE_LICENSE("GPL");
@@ -1669,10 +1802,526 @@ static int cmd_detach_host(struct ls_vhub *hub, int argc, char **argv)
     return 0;
 }
 
+static int ulpi_phy_read(struct ls_vhub *vhub, u8 reg_addr, u8 *val)
+{
+    u32 reg;
+    int retries = 100;
+
+    /* issue read: NEWREGREQ=1, REGWR=0, REGADDR=reg_addr */
+    reg = DWC3_ULPI_PHYACC_NEWREGREQ |
+          DWC3_ULPI_PHYACC_REGADDR(reg_addr);
+    vhub_writel(vhub->regs, DWC3_GUSB2PHYACC_ULPI(0), reg);
+
+    /* poll for completion */
+    do {
+        reg = vhub_readl(vhub->regs, DWC3_GUSB2PHYACC_ULPI(0));
+        if (reg & DWC3_ULPI_PHYACC_VSTSDONE)
+            break;
+        udelay(1);
+    } while (--retries);
+
+    if (!retries) {
+        dev_err(&vhub->pdev->dev, "ULPI PHY read timeout, reg=0x%02x\n", reg_addr);
+        return -ETIMEDOUT;
+    }
+
+    *val = reg & 0xff;
+    return 0;
+}
+
+static int ulpi_phy_write(struct ls_vhub *vhub, u8 reg_addr, u8 val)
+{
+    u32 reg;
+    int retries = 100;
+
+    reg = DWC3_ULPI_PHYACC_NEWREGREQ |
+          DWC3_ULPI_PHYACC_REGWR |
+          DWC3_ULPI_PHYACC_REGADDR(reg_addr) |
+          DWC3_ULPI_PHYACC_REGDATA(val);
+    vhub_writel(vhub->regs, DWC3_GUSB2PHYACC_ULPI(0), reg);
+
+    do {
+        reg = vhub_readl(vhub->regs, DWC3_GUSB2PHYACC_ULPI(0));
+        if (reg & DWC3_ULPI_PHYACC_VSTSDONE)
+            break;
+        udelay(1);
+    } while (--retries);
+
+    if (!retries) {
+        dev_err(&vhub->pdev->dev, "ULPI PHY write timeout, reg=0x%02x\n", reg_addr);
+        return -ETIMEDOUT;
+    }
+
+    return 0;
+}
+
+static int cmd_ulpi_phy_reg(struct ls_vhub *hub, int argc, char **argv)
+{
+    u8 reg_addr, val;
+    int ret;
+
+    if (argc < 2) {
+        /* dump key USB3320 registers */
+        u8 vidl, vidh, pidl, pidh;
+        u8 func_ctrl, iface_ctrl, otg_ctrl;
+        u8 usb_intr, debug, usb_io;
+
+        ulpi_phy_read(hub, 0x00, &vidl);       /* Vendor ID Low */
+        ulpi_phy_read(hub, 0x01, &vidh);       /* Vendor ID High */
+        ulpi_phy_read(hub, 0x02, &pidl);       /* Product ID Low */
+        ulpi_phy_read(hub, 0x03, &pidh);       /* Product ID High */
+        ulpi_phy_read(hub, 0x04, &func_ctrl);  /* Function Control */
+        ulpi_phy_read(hub, 0x07, &iface_ctrl); /* Interface Control */
+        ulpi_phy_read(hub, 0x0A, &otg_ctrl);   /* OTG Control */
+        ulpi_phy_read(hub, 0x13, &usb_intr);   /* USB Interrupt Status */
+        ulpi_phy_read(hub, 0x15, &debug);      /* Debug (Linestate) */
+        ulpi_phy_read(hub, 0x39, &usb_io);     /* USB IO & Power Mgmt */
+
+        dev_info(&hub->pdev->dev,
+            "USB3320 regs:\n"
+            "  VID Low            (0x00) = 0x%02x\n"
+            "  VID High           (0x01) = 0x%02x\n"
+            "  PID Low            (0x02) = 0x%02x\n"
+            "  PID High           (0x03) = 0x%02x\n"
+            "  Function Control   (0x04) = 0x%02x\n"
+            "  Interface Control  (0x07) = 0x%02x\n"
+            "  OTG Control        (0x0A) = 0x%02x\n"
+            "  USB Intr Status    (0x13) = 0x%02x\n"
+            "  Debug (Linestate)  (0x15) = 0x%02x\n"
+            "  USB IO & Pwr Mgmt  (0x39) = 0x%02x\n",
+            vidl, vidh, pidl, pidh,
+            func_ctrl, iface_ctrl, otg_ctrl, usb_intr, debug, usb_io);
+        return 0;
+    }
+
+    /* read or write specific register */
+    ret = kstrtou8(argv[1], 0, &reg_addr);
+    if (ret)
+        return ret;
+
+    if (argc >= 3) {
+        ret = kstrtou8(argv[2], 0, &val);
+        if (ret)
+            return ret;
+        ret = ulpi_phy_write(hub, reg_addr, val);
+        dev_info(&hub->pdev->dev, "ULPI write reg 0x%02x = 0x%02x (%s)\n",
+                 reg_addr, val, ret ? "FAIL" : "OK");
+    } else {
+        ret = ulpi_phy_read(hub, reg_addr, &val);
+        dev_info(&hub->pdev->dev, "ULPI read  reg 0x%02x = 0x%02x (%s)\n",
+                 reg_addr, val, ret ? "FAIL" : "OK");
+    }
+
+    return ret;
+}
+
+/* ep1 test data context — freed in completion callback */
+struct ep1_test_ctx {
+    struct ls_vhub *vhub;
+    void *buf;
+    dma_addr_t dma;
+    size_t len;
+    struct ls_vhub_req req;
+};
+
+static int finish = 0;
+
+static void ep1_test_complete(struct usb_ep *ep, struct usb_request *request)
+{
+    struct ep1_test_ctx *ctx = request->context;
+
+    vhub_dbg_vhub(ctx->vhub, "ep1_test: sent %d/%zu bytes, status = %d\n",
+                  request->actual, ctx->len, request->status);
+
+    dma_free_coherent(&ctx->vhub->pdev->dev, ctx->len, ctx->buf, ctx->dma);
+    kfree(ctx);
+    finish = 5;
+}
+
+/*
+ * Inject test data via ep1 (interrupt IN endpoint) to the host.
+ * Usage: ep1_test <bytes> [fill_byte]
+ *   bytes    — number of bytes to send (1 ~ 65536)
+ *   fill_byte — optional, fill pattern (0~255), default is incrementing 0,1,2,...
+ */
+static int cmd_ep1_test(struct ls_vhub *hub, int argc, char **argv)
+{
+    struct ep1_test_ctx *ctx;
+    unsigned long size, fill = 0;
+    bool inc_fill = true;
+    unsigned long flags;
+    int ret;
+
+    if (argc < 2) {
+        dev_err(&hub->pdev->dev, "usage: ep1_test <bytes> [fill_byte]\n");
+        return -EINVAL;
+    }
+
+    ret = kstrtoul(argv[1], 0, &size);
+    if (ret || size == 0 || size > 65536) {
+        dev_err(&hub->pdev->dev, "ep1_test: invalid size %s (1~65536)\n", argv[1]);
+        return -EINVAL;
+    }
+
+    if (argc >= 3) {
+        ret = kstrtoul(argv[2], 0, &fill);
+        if (ret || fill > 255) {
+            dev_err(&hub->pdev->dev, "ep1_test: invalid fill byte %s\n", argv[2]);
+            return -EINVAL;
+        }
+        inc_fill = false;
+    }
+
+    ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+    if (!ctx)
+        return -ENOMEM;
+
+    ctx->vhub = hub;
+    ctx->len = size;
+    ctx->buf = dma_alloc_coherent(&hub->pdev->dev, size, &ctx->dma, GFP_KERNEL);
+    if (!ctx->buf) {
+        dev_err(&hub->pdev->dev, "ep1_test: dma_alloc %zu bytes failed\n", size);
+        kfree(ctx);
+        return -ENOMEM;
+    }
+
+    /* fill buffer */
+    if (inc_fill) {
+        for (size_t i = 0; i < size; i++)
+            ((u8 *)ctx->buf)[i] = (u8)(i & 0xff);
+    } else {
+        memset(ctx->buf, (u8)fill, size);
+    }
+
+    ctx->req.request.buf      = ctx->buf;
+    ctx->req.request.length   = size;
+    ctx->req.request.dma      = ctx->dma;
+    ctx->req.request.actual   = 0;
+    ctx->req.request.complete = ep1_test_complete;
+    ctx->req.request.context  = ctx;
+    ctx->req.dma_mapped       = false;
+    ctx->req.internel       = true;
+    ctx->req.dir = true;
+
+    finish = 0;
+
+    ls_vhub_lock(hub, &flags);
+    ret = ls_vhub_epn_queue_req(hub->epn.ep, &ctx->req);
+    ls_vhub_unlock(hub, &flags);
+
+    while (finish <= 5)
+    {
+        struct ls_vhub_ep *ep = hub->epn.ep;
+        u8 ep_num  = ep->number;                        /* 物理端点号 */
+        u32 gsts       = vhub_readl(hub->regs, DWC3_GSTS);
+        u32 buserr_lo  = vhub_readl(hub->regs, DWC3_GBUSERRADDRLO);
+        u32 buserr_hi  = vhub_readl(hub->regs, DWC3_GBUSERRADDRHI);
+        u32 dsts       = vhub_readl(hub->regs, DWC3_DSTS);
+        u32 evt_cnt    = vhub_readl(hub->regs, DWC3_GEVNTCOUNT(0));
+        u32 depcmd     = vhub_readl(hub->regs, DWC3_DEPCMD(ep_num));
+        u32 trb0_size  = ep->trb->trb[0].size;
+        u32 trb0_ctrl  = ep->trb->trb[0].ctrl;
+        u32 trb1_ctrl  = ep->trb->trb[1].ctrl;
+        u8  fifo_nr    = ep_num >> 1;                      /* TX FIFO 索引 */
+        u32 mdwidth;   /* RAM 数据宽度 (bits), 来自 GHWPARAMS0[15:8] */
+        u32 txfifo_depth;
+        u32 txfifo_space;
+
+        /* MDWIDTH: 一次读 GHWPARAMS0 即可 */
+        mdwidth = (vhub_readl(hub->regs, DWC3_GHWPARAMS0) >> 8) & 0xff;
+
+        /* GTXFIFOSIZ: 直接读 depth */
+        txfifo_depth = vhub_readl(hub->regs, DWC3_GTXFIFOSIZ(fifo_nr)) & 0xffff;
+
+        /* GDBGFIFOSPACE: NUM=FIFO编号, TYPE=0(TxFIFO), 先写后读 */
+        vhub_writel(hub->regs, DWC3_GDBGFIFOSPACE,
+                    DWC3_GDBGFIFOSPACE_NUM(fifo_nr) |
+                    DWC3_GDBGFIFOSPACE_TYPE(0));
+        txfifo_space = DWC3_GDBGFIFOSPACE_SPACE(vhub_readl(hub->regs, DWC3_GDBGFIFOSPACE));
+
+        vhub_dbg_vhub(hub,
+            "ep1_test: ep%d trb0[ctrl=0x%x size=%u] trb1[ctrl=0x%x] "
+            "DSTS=0x%x GSTS=0x%x BusErr=%llx EvtCnt=0x%x TxFIFO%u=%u/%u mdwidth=%u DEPCMD=0x%x\n",
+            ep_num,
+            trb0_ctrl, trb0_size & DWC3_TRB_SIZE_MASK, trb1_ctrl,
+            dsts, gsts, (u64)buserr_hi << 32 | buserr_lo,
+            evt_cnt, fifo_nr, txfifo_space, txfifo_depth, mdwidth, depcmd);
+
+        msleep(3000);
+        finish++;
+    }
+
+    dev_info(&hub->pdev->dev, "ep1_test: queued %zu bytes, fill=%s\n",
+             size, inc_fill ? "increment" : argv[2]);
+    return ret;
+}
+
+/* Dump DWC3 controller info: bus_clk rate, TX FIFO, RAM clock */
+static const char *usb_lnkst_name(u32 lnkst, u32 connectspd)
+{
+    if (connectspd == 4) { /* SuperSpeed */
+        static const char * const ss_names[] = {
+            [0] = "U0",      [1] = "U1",       [2] = "U2",
+            [3] = "U3",      [4] = "SS_DIS",    [5] = "RX_DET",
+            [6] = "SS_INACT",[7] = "POLL",      [8] = "RECOV",
+            [9] = "HRESET",  [10] = "CMPLY",    [11] = "LPBK",
+            [15] = "Resume/Reset"
+        };
+        if (lnkst < 16 && ss_names[lnkst])
+            return ss_names[lnkst];
+        return "Reserved";
+    }
+    /* HS/FS/LS */
+    static const char * const hs_names[] = {
+        [0] = "On",    [2] = "Sleep(L1)",  [3] = "Suspend(L2)",
+        [4] = "Disconnected", [5] = "EarlySuspend",
+        [14] = "Reset", [15] = "Resume"
+    };
+    if (lnkst < 16 && hs_names[lnkst])
+        return hs_names[lnkst];
+    return "Reserved";
+}
+
+/*
+ * cmd_status — dump key controller / endpoint registers for debugging
+ * USB Transaction Errors (COMP_USB_TRANSACTION_ERROR) from the device side.
+ *
+ * Covers: GSTS, DSTS, DCTL, DCFG, DEVTEN, GEVNTCOUNT0, DALEPENA, DGCMD,
+ *         and DEPCMDn for every physical endpoint.
+ */
+static int cmd_status(struct ls_vhub *hub, int argc, char **argv)
+{
+    u32 gsts       = vhub_readl(hub->regs, DWC3_GSTS);
+    u32 dsts       = vhub_readl(hub->regs, DWC3_DSTS);
+    u32 dctl       = vhub_readl(hub->regs, DWC3_DCTL);
+    u32 dcfg       = vhub_readl(hub->regs, DWC3_DCFG);
+    u32 devten     = vhub_readl(hub->regs, DWC3_DEVTEN);
+    u32 evtcnt0    = vhub_readl(hub->regs, DWC3_GEVNTCOUNT(0));
+    u32 dalepena   = vhub_readl(hub->regs, DWC3_DALEPENA);
+    u32 dgcmd      = vhub_readl(hub->regs, DWC3_DGCMD);
+    u32 connectspd = dsts & 7;
+    u32 lnkst      = (dsts >> 18) & 0xf;
+    u32 soffn      = (dsts >> 3) & 0x3fff;
+    u32 hwparams3  = vhub_readl(hub->regs, DWC3_GHWPARAMS3);
+    int num_eps    = (hwparams3 >> 12) & 0x3f;
+
+    dev_info(&hub->pdev->dev,
+        "========== Controller Status ==========\n");
+
+    /* ---- GSTS ---- */
+    dev_info(&hub->pdev->dev,
+        "[GSTS   0x%08x] BUSERRADDRVLD=%d  CSRTimeout=%d  DeviceIP=%d  HostIP=%d  CURMOD=%d(%s)\n",
+        gsts,
+        !!(gsts & BIT(4)),  !!(gsts & BIT(5)),
+        !!(gsts & BIT(6)),  !!(gsts & BIT(7)),
+        gsts & 3, (gsts & 3) == 0 ? "Device" : ((gsts & 3) == 1 ? "Host" : "?"));
+
+    /* ---- DSTS ---- */
+    dev_info(&hub->pdev->dev,
+        "[DSTS   0x%08x] DCNRD=%d  COREIDLE=%d  DEVCTRLHLT=%d  RXFIFOEMPTY=%d  "
+        "USBLnkSt=0x%x(%s)  SOFFN=0x%x(%u)  CONNECTSPD=%d(%s)\n",
+        dsts,
+        !!(dsts & BIT(29)), !!(dsts & BIT(23)), !!(dsts & BIT(22)), !!(dsts & BIT(17)),
+        lnkst, usb_lnkst_name(lnkst, connectspd),
+        soffn, soffn,
+        connectspd,
+        connectspd == 4 ? "SuperSpeed" :
+        connectspd == 0 ? "HighSpeed" :
+        connectspd == 1 ? "FullSpeed" : "?");
+
+    /* ---- DCTL ---- */
+    dev_info(&hub->pdev->dev,
+        "[DCTL   0x%08x] RUN_STOP=%d  CSFTRST=%d  ULStChngReq=0x%x\n",
+        dctl,
+        !!(dctl & BIT(31)), !!(dctl & BIT(30)),
+        (dctl >> 5) & 0xf);
+
+    /* ---- DCFG ---- */
+    dev_info(&hub->pdev->dev,
+        "[DCFG   0x%08x] DevAddr=%u  DevSpd=%u  NumP=%u\n",
+        dcfg,
+        (dcfg >> 3) & 0x7f,  /* DevAddr */
+        dcfg & 7,             /* DevSpd */
+        (dcfg >> 17) & 0x1f); /* NumP */
+
+    /* ---- DEVTEN ---- */
+    dev_info(&hub->pdev->dev,
+        "[DEVTEN 0x%08x] Disconn=%d  USBRst=%d  ConnectDone=%d  "
+        "ULStChng=%d  WkUp=%d  HiberReq=%d  L1Susp=%d  "
+        "Sof=%d  ErrticErr=%d  CmdCmplt=%d  EvntOverflow=%d  "
+        "VndrDevTst=%d\n",
+        devten,
+        !!(devten & BIT(0)),  !!(devten & BIT(1)),  !!(devten & BIT(2)),
+        !!(devten & BIT(3)),  !!(devten & BIT(4)),  !!(devten & BIT(5)),
+        !!(devten & BIT(8)),  !!(devten & BIT(7)),
+        !!(devten & BIT(9)),  !!(devten & BIT(10)),
+        !!(devten & BIT(11)), !!(devten & BIT(12)));
+
+    /* ---- GEVNTCOUNT0 ---- */
+    dev_info(&hub->pdev->dev,
+        "[EVTCNT0 0x%08x] count=%u  EVNT_HANDLER_BUSY=%d\n",
+        evtcnt0, evtcnt0 >> 2, !!(evtcnt0 & BIT(31)));
+
+    /* ---- DALEPENA ---- */
+    dev_info(&hub->pdev->dev,
+        "[DALEPENA 0x%08x] active_eps=0x%08x\n",
+        dalepena, dalepena);
+
+    /* ---- DGCMD ---- */
+    dev_info(&hub->pdev->dev,
+        "[DGCMD  0x%08x] CMDTYP=0x%x  CMDACT=%d  CMDIOC=%d  CMDSTATUS=0x%x\n",
+        dgcmd,
+        dgcmd & 0xff, !!(dgcmd & BIT(10)), !!(dgcmd & BIT(8)),
+        (dgcmd >> 12) & 0xf);
+
+    /* ---- DEPCMD for each physical endpoint ---- */
+    dev_info(&hub->pdev->dev, "--- Per-Endpoint Status (%d phys eps) ---\n", num_eps);
+    for (int n = 0; n < num_eps; n++) {
+        u32 depcmd = vhub_readl(hub->regs, DWC3_DEPCMD(n));
+        u32 cmdtyp     = depcmd & 0xf;
+        u32 cmdact     = !!(depcmd & BIT(10));
+        u32 cmdioc     = !!(depcmd & BIT(8));
+        u32 cmdstatus  = (depcmd >> 12) & 0xf;
+        u32 hi_pri_frm = !!(depcmd & BIT(11));
+
+        /* only print endpoints with cmdact set or non-zero fields */
+        if (cmdact || cmdstatus || cmdtyp)
+            dev_info(&hub->pdev->dev,
+                "  DEPCMD[%2d] 0x%08x: CMDTYP=0x%x CMDACT=%d "
+                "CMDIOC=%d HiPri/ForceRM=%d CMDSTATUS=0x%x%s\n",
+                n, depcmd, cmdtyp, cmdact, cmdioc, hi_pri_frm,
+                cmdstatus,
+                cmdstatus == 0 ? "(OK)" :
+                cmdstatus == 1 ? "(CmdErr)" :
+                cmdstatus == 2 ? "(NoResource)" : "");
+    }
+
+    dev_info(&hub->pdev->dev,
+        "==========================================\n");
+
+    return 0;
+}
+
+static int cmd_controller_info(struct ls_vhub *hub, int argc, char **argv)
+{
+    unsigned long clk_rate = hub->clk ? clk_get_rate(hub->clk) : 0;
+
+    dev_info(&hub->pdev->dev,
+        "=== DWC3 Controller Info ===\n"
+        "  bus_clk (vhub-clk) = %lu Hz (%lu.%03lu MHz)\n"
+        "  EN_PWROPT          = 0 (no clock gating)\n",
+        clk_rate, clk_rate / 1000000, (clk_rate / 1000) % 1000);
+
+    /* Dump key GCTL clock fields */
+    u32 gctl = vhub_readl(hub->regs, DWC3_GCTL);
+    dev_info(&hub->pdev->dev,
+        "  GCTL          = 0x%08x\n"
+        "    DSBLCLKGTNG  = %d\n"
+        "    RAMCLKSEL    = %d (%s)\n"
+        "    PWRDNSCALE   = 0x%x\n",
+        gctl,
+        gctl & 1,
+        (gctl >> 6) & 3,
+        ((gctl >> 6) & 3) == 0 ? "bus_clk" :
+        ((gctl >> 6) & 3) == 1 ? "pipe_clk" :
+        ((gctl >> 6) & 3) == 2 ? "pipe/2" : "mac2_clk",
+        (gctl >> 19) & 0x1fff);
+
+    /* Dump TX FIFO sizes — device mode: one per IN endpoint, 16 total */
+    u32 mdwidth = (vhub_readl(hub->regs, DWC3_GHWPARAMS0) >> 8) & 0xff;
+    dev_info(&hub->pdev->dev,
+        "  MDWIDTH = %u bits (%u bytes/word)\n", mdwidth, mdwidth / 8);
+    for (int i = 0; i < 16; i++) {
+        u32 txfifo = vhub_readl(hub->regs, 0xc300 + i * 4);
+        u32 depth = txfifo & 0xffff;
+        dev_info(&hub->pdev->dev,
+            "  GTXFIFOSIZ[%2d] = 0x%08x (addr=0x%04x, depth=%u words = %u bytes)\n",
+            i, txfifo, (txfifo >> 16) & 0xffff, depth, depth * (mdwidth / 8));
+    }
+
+    /* Dump HW params */
+    u32 hw0 = vhub_readl(hub->regs, DWC3_GHWPARAMS0);
+    u32 hw1 = vhub_readl(hub->regs, DWC3_GHWPARAMS1);
+    dev_info(&hub->pdev->dev,
+        "  GHWPARAMS0 = 0x%08x\n"
+        "  GHWPARAMS1 = 0x%08x\n",
+        hw0, hw1);
+
+    return 0;
+}
+
+/* Dump all TX FIFO and RX FIFO space usage via GDBGFIFOSPACE */
+static int cmd_fifo_space(struct ls_vhub *hub, int argc, char **argv)
+{
+    u32 mdwidth = (vhub_readl(hub->regs, DWC3_GHWPARAMS0) >> 8) & 0xff;
+    u32 word_bytes = mdwidth / 8;
+    u32 hwparams3 = vhub_readl(hub->regs, DWC3_GHWPARAMS3);
+
+    /* GHWPARAMS3: NUM_EPS[17:12] = total physical endpoints */
+    int num_eps = (hwparams3 >> 12) & 0x3f;
+
+    dev_info(&hub->pdev->dev, "=== FIFO Space (MDWIDTH=%u bits, %u B/word, %d phys eps, "
+             "TX RAM depth=%d) ===\n",
+             mdwidth, word_bytes, num_eps,
+             ls_vhub_txfifo_ram_depth(hub));
+
+    /* TX FIFO: query by FIFO number (not physical endpoint number),
+     * because GDBGFIFOSPACE TYPE=0 maps NUM directly to TxFIFO[NUM].
+     */
+    dev_info(&hub->pdev->dev, "--- TX FIFO ---\n");
+    for (int ep = 1; ep < num_eps; ep += 2) {
+        u8 fifo_nr = ep >> 1;
+        u32 txfifosiz = vhub_readl(hub->regs, DWC3_GTXFIFOSIZ(fifo_nr));
+        u32 depth = txfifosiz & 0xffff;
+
+        if (depth == 0)
+            continue;
+
+        vhub_writel(hub->regs, DWC3_GDBGFIFOSPACE,
+                    DWC3_GDBGFIFOSPACE_NUM(fifo_nr) |     /* NUM = FIFO number */
+                    DWC3_GDBGFIFOSPACE_TYPE(0));           /* 0 = TxFIFO */
+        u32 space = DWC3_GDBGFIFOSPACE_SPACE(
+                    vhub_readl(hub->regs, DWC3_GDBGFIFOSPACE));
+
+        dev_info(&hub->pdev->dev,
+            "  ep%-2d → TxFIFO%-2u: %4u/%4u words (%5u/%5u bytes)%s\n",
+            ep, fifo_nr, space, depth,
+            space * word_bytes, depth * word_bytes,
+            space == depth ? " [empty]" : "");
+    }
+
+    /* RX FIFO: shared, query via FIFO 0 (single RXFIFO in device mode) */
+    dev_info(&hub->pdev->dev, "--- RX FIFO (shared) ---\n");
+    {
+        u32 rxfifosiz = vhub_readl(hub->regs, DWC3_GRXFIFOSIZ(0));
+        u32 rx_depth = rxfifosiz & 0xffff;
+
+        vhub_writel(hub->regs, DWC3_GDBGFIFOSPACE,
+                    DWC3_GDBGFIFOSPACE_NUM(0) |
+                    DWC3_GDBGFIFOSPACE_TYPE(1));           /* 1 = RxFIFO */
+        u32 rx_space = DWC3_GDBGFIFOSPACE_SPACE(
+                       vhub_readl(hub->regs, DWC3_GDBGFIFOSPACE));
+
+        dev_info(&hub->pdev->dev,
+            "  shared RxFIFO:   %4u/%4u words (%5u/%5u bytes)%s\n",
+            rx_space, rx_depth,
+            rx_space * word_bytes, rx_depth * word_bytes,
+            rx_space == rx_depth ? " [empty]" : "");
+    }
+
+    return 0;
+}
+
+// TODO: 添加一个 trace 机制，用于跟踪驱动路径
 static struct vusb_debug_cmd debug_cmds[] = {
-    {"event_buf", cmd_event_buf, "event_buf" },
-    {"attach", cmd_attach_host, "attach <port>" },
-    {"detach", cmd_detach_host, "detach <port>" }
+    {"event_buf",    cmd_event_buf,    "event_buf" },
+    {"attach",       cmd_attach_host,  "attach <port>" },
+    {"detach",       cmd_detach_host,  "detach <port>" },
+    {"ulpi_phy_reg", cmd_ulpi_phy_reg, "ulpi_phy_reg [addr] [val]"},
+    {"ep1_test",     cmd_ep1_test,     "ep1_test <bytes> [fill_byte]"},
+    {"fifo",         cmd_fifo_space,     "fifo — dump all TX/RX FIFO space via GDBGFIFOSPACE"},
+    {"info",         cmd_controller_info, "info — dump controller clock/FIFO info"},
+    {"status",       cmd_status,         "status — dump GSTS/DSTS/DCTL/DCFG/DEVTEN/EVTCNT/DALEPENA/DGCMD/DEPCMD for debugging"},
 };
 
 static int run_debug_cmd(struct ls_vhub *vhub, char *buf)

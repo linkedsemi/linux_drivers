@@ -42,8 +42,6 @@ static void ls_vhub_ep0_xfer_status(struct ls_vhub *vhub, struct ls_vhub_ep *ep)
 {
     struct ls_vhub_ctrl_ep *ctrl_ep = ls_vhub_cur_ctrl_ep(ep);
 
-    ctrl_ep->state = EP0_STATUS_PHASE;
-
     if (ctrl_ep->three_stage_setup == true) {
         /* three stage, send or receive zlp */
         ls_vhub_ep_prepare_trb(&ep->trb->trb[0], ep->trb_dma, 0, DWC3_TRBCTL_CONTROL_STATUS3, false);
@@ -74,7 +72,8 @@ static int ls_vhub_ep0_xfer_data(struct ls_vhub *vhub, struct ls_vhub_ep *ep, st
     u32 trb_len = 0;
     int ret;
 
-    dev_dbg(vhub_ep_dev(ep), "req->request.length = %d, req->dir = %d, ep->endpoint.maxpacket = %d\n", req->request.length, req->dir, ep->endpoint.maxpacket);
+    vhub_dbg_ep(ep, "ep0 xfer data: length = %d, dir = %d, maxpacket = %d\n",
+                req->request.length, req->dir, ep->endpoint.maxpacket);
 
     if (req->request.length == 0) {
         if (!req->dir)
@@ -151,7 +150,7 @@ static int ls_vhub_ep0_setup(struct ls_vhub *vhub, const union evt_buf *evt)
     ret = ls_vhub_ep0_dispatch_setup(vhub, ep, setup_packet);
 
 out:
-    if (ret) {
+    if (ret < 0) {
         /* stall ep0 */
         ls_vhub_ep0_stall_and_restart(ep);
     }
@@ -196,6 +195,8 @@ static void ls_vhub_ep0_data_complete(struct ls_vhub *vhub, const union evt_buf 
     xfer_len = req->request.length - remain;
     req->request.actual += xfer_len;
 
+    vhub_dbg_ep(ep0_req, "ep0 data complete: actual = %d\n", req->request.actual);
+
     /* Short IN transfer: cancel queued requests and restart EP0 */
     if (req->dir && xfer_len < req->request.length) {
         if (!list_empty(&ep0_req->req_list))
@@ -229,11 +230,26 @@ static void ls_vhub_ep0_xfer_notready(struct ls_vhub *vhub, const union evt_buf 
 {
     u8 ep_num = evt->depevt.phy_ep_num;
     struct ls_vhub_ep *ep = &vhub->ep_pool.eps[ep_num];
+    struct ls_vhub_ctrl_ep *ctrl_ep = ls_vhub_cur_ctrl_ep(ep);
+    struct ls_vhub_dev *dev = ep->dev;
 
     switch (evt->depevt.evt_status) {
     case DEPEVT_STATUS_CONTROL_DATA:
+        vhub_dbg_ep(ep, "ep0 xfer notready ep %d: CONTROL_DATA\n", ep_num);
         break;
     case DEPEVT_STATUS_CONTROL_STATUS:
+        /* update next control transfer state */
+        ctrl_ep->state = EP0_STATUS_PHASE;
+        vhub_dbg_ep(ep, "ep0 xfer notready ep %d: CONTROL_STATUS\n", ep_num);
+        /* upper layer delayed status */
+        if (dev && dev->delayed_status) {
+            if (!list_empty(&ctrl_ep->out->req_list)) {
+                dev->delayed_status = 0;
+                usb_gadget_set_state(dev->gadget, USB_STATE_CONFIGURED);
+                ls_vhub_ep0_xfer_status(vhub, ep);
+            }
+            return;
+        }
         ls_vhub_ep0_xfer_status(vhub, ep);
         break;
     default:
@@ -270,7 +286,9 @@ int ls_vhub_ep0_queue_req(struct ls_vhub_ep *ep0, struct ls_vhub_req *req)
     struct ls_vhub *vhub = ep0->vhub;
     struct ls_vhub_ctrl_ep *ctrl_ep;
 
-    if (ep0->dev && ep0->dev->enabled == false) {
+    struct ls_vhub_dev *dev = ep0->dev;
+
+    if (dev && dev->enabled == false) {
         dev_err(vhub_ep_dev(ep0), "device not enabled, queue fail!!\n");
         return -ENOTCONN;
     }
@@ -281,12 +299,23 @@ int ls_vhub_ep0_queue_req(struct ls_vhub_ep *ep0, struct ls_vhub_req *req)
     list_add_tail(&req->node, &ep0->req_list);
 
     /* get actual transfer ep0 */
-    if (ep0->dev && ep0->dev->address == 0) {
+    if (dev && dev->address == 0) {
         ep0 = vhub->common_ep0.out;
     }
+
     ctrl_ep = ls_vhub_cur_ctrl_ep(ep0);
     /* current dir */
     req->dir = ctrl_ep->expect_in;
+
+    if (dev && dev->delayed_status) {
+        dev->delayed_status = 0;
+        usb_gadget_set_state(dev->gadget, USB_STATE_CONFIGURED);
+        vhub_dbg_dev(dev, "delayed_status complete state=%d\n", ctrl_ep->state);
+        if (ctrl_ep->state == EP0_STATUS_PHASE) {
+            ls_vhub_ep0_xfer_status(vhub, ep0 + !ctrl_ep->expect_in);
+        }
+        return 0;
+    }
 
     if (ctrl_ep->three_stage_setup) {
         ctrl_ep->state = EP0_DATA_PHASE;

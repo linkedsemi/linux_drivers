@@ -8,6 +8,9 @@
 #include <linux/spinlock.h>
 #include <linux/usb/gadget.h>
 #include <linux/wait.h>
+#include <linux/device.h>
+#include <linux/kernel.h>
+#include <linux/printk.h>
 
 /*
  * ============================================================================
@@ -35,19 +38,21 @@
 
 #define DWC3_GSBUSCFG0              0xc100
 #define DWC3_GSBUSCFG1              0xc104
-#define DWC3_GTXTHRCFG              0xc108
-#define DWC3_GRXTHRCFG              0xc10c
+#define DWC3_GTXTHRCFG              0xc108 // Tx Threshold, is not applicable in USB 2.0-only mode
+#define DWC3_GRXTHRCFG              0xc10c // Rx Threshold, SS only
 #define DWC3_GCTL                   0xc110
-#define DWC3_GEVTEN                 0xc114
+#define DWC3_GPMSTS                 0xc114 // Power Mgmt Status, hibernation only
 #define DWC3_GSTS                   0xc118
 #define DWC3_GUCTL1                 0xc11c
 #define DWC3_GSNPSID                0xc120
 #define DWC3_GGPIO                  0xc124
 #define DWC3_GUID                   0xc128
 #define DWC3_GUCTL                  0xc12c
+#define DWC3_GBUSERRADDRLO          0xc130
+#define DWC3_GBUSERRADDRHI          0xc134
 
-#define DWC3_GPRTBIMAP0             0xc138
-#define DWC3_GPRTBIMAP1             0xc13c
+#define DWC3_GPRTBIMAP0             0xc138 // Port-to-Bus mapping, SS only
+#define DWC3_GPRTBIMAP1             0xc13c // Port-to-Bus mapping, SS only
 #define DWC3_GHWPARAMS0             0xc140
 #define DWC3_GHWPARAMS1             0xc144
 #define DWC3_GHWPARAMS2             0xc148
@@ -56,9 +61,34 @@
 #define DWC3_GHWPARAMS5             0xc154
 #define DWC3_GHWPARAMS6             0xc158
 #define DWC3_GHWPARAMS7             0xc15c
+#define DWC3_GDBGFIFOSPACE          0xc160 // FIFO space debug: write SEL then read SPACE_AVAILABLE
+#define DWC3_GTXFIFOSIZ(n)           (0xc300 + ((n) * 0x04)) // TX FIFO RAM start addr + depth
+#define DWC3_GTXFIFOSIZ_DEPTH(n)     ((n) & 0xffff)
+#define DWC3_GTXFIFOSIZ_TXFSTADDR(n) ((n) & 0xffff0000)
+#define DWC3_GRXFIFOSIZ(n)           (0xc380 + ((n) * 0x04)) // RX FIFO RAM start addr + depth
 #define DWC3_GHWPARAMS8             0xc600
+#define DWC3_GFLADJ                 0xc630 // Frame Length Adj, REFCLK_* fields LPM/Hibernation only
+
+/* HWPARAMS0 field decode */
+#define DWC3_HWPARAMS0_MDWIDTH(n)   (((n) >> 8) & 0xff)
+/* HWPARAMS1 field decode */
+#define DWC3_HWPARAMS1_SPRAM_TYPE(n) (((n) >> 23) & 1)  /* 1 = single-port RAM */
+/* HWPARAMS6 field decode */
+#define DWC3_HWPARAMS6_RAM0_DEPTH(n)   (((n) >> 16) & 0xffff)
+/* HWPARAMS7 field decode */
+#define DWC3_HWPARAMS7_RAM1_DEPTH(n)   ((n) & 0xffff)
 
 #define DWC3_GUSB2PHYCFG(n)         (0xc200 + ((n) * 0x04))
+#define DWC3_GUSB2PHYACC_ULPI(n)   (0xc280 + ((n) * 0x04))
+
+/* GUSB2PHYACC_ULPI bits */
+#define DWC3_ULPI_PHYACC_NEWREGREQ  BIT(25)
+#define DWC3_ULPI_PHYACC_VSTSDONE   BIT(24)
+#define DWC3_ULPI_PHYACC_VSTSBSY    BIT(23)
+#define DWC3_ULPI_PHYACC_REGWR      BIT(22)
+#define DWC3_ULPI_PHYACC_REGADDR(n) (((n) & 0x3f) << 16)
+#define DWC3_ULPI_PHYACC_EXTREGADDR(n) (((n) & 0xff) << 8)
+#define DWC3_ULPI_PHYACC_REGDATA(n) ((n) & 0xff)
 
 /*
  * ============================================================================
@@ -66,8 +96,8 @@
  * ============================================================================
  */
 
-#define DWC3_DCFG                   0xc700
-#define DWC3_DCTL                   0xc704
+#define DWC3_DCFG                   0xc700 // Device Config, DevSpd=HS/FS in USB 2.0-only mode
+#define DWC3_DCTL                   0xc704 // Device Control, L1HibernationEn/KeepConnect always 0 (EN_PWROPT=0)
 #define DWC3_DEVTEN                 0xc708
 #define DWC3_DSTS                   0xc70c
 #define DWC3_DGCMDPAR               0xc710
@@ -117,15 +147,67 @@
  * ============================================================================
  */
 
-#define DWC3_DCFG_DEVADDR(addr)     ((addr) << 3)
+#define DWC3_DCFG_DEVSPD(n)         ((n) & 0x7)        /* [2:0] */
+#define DWC3_DCFG_DEVSPD_HS         0
+#define DWC3_DCFG_DEVSPD_FS         1
+#define DWC3_DCFG_DEVSPD_SS         4
+#define DWC3_DCFG_DEVADDR(addr)     ((addr) << 3)      /* [9:3] */
 #define DWC3_DCFG_DEVADDR_MASK      DWC3_DCFG_DEVADDR(0x7f)
+#define DWC3_DCFG_INTRNUM(n)        (((n) & 0x3f) << 12) /* [17:12] */
+#define DWC3_DCFG_NUMP_SET(n)       (((n) & 0x1f) << 17) /* [21:17] */
+#define DWC3_DCFG_LPM_CAP           BIT(22)
+
+/* GUCTL fields */
+#define DWC3_GUCTL_REFCLKPER(n)     (((n) & 0x3ff) << 22) /* [31:22] */
+
+/* GCTL fields (partial, add as needed) */
+#define DWC3_GCTL_PWRDNSCALE(n)     ((n) << 19)
+#define DWC3_GCTL_U2RSTECN          BIT(16)
+#define DWC3_GCTL_PRTCAPDIR(n)      ((n) << 12)
+#define DWC3_GCTL_PRTCAP_HOST       1
+#define DWC3_GCTL_PRTCAP_DEVICE     2
+#define DWC3_GCTL_PRTCAP_OTG        3
+#define DWC3_GCTL_CORESOFTRESET     BIT(11)
+#define DWC3_GCTL_SOFITPSYNC        BIT(10)
+#define DWC3_GCTL_SCALEDOWN(n)      ((n) << 4)
+#define DWC3_GCTL_DISSCRAMBLE       BIT(3)
+#define DWC3_GCTL_U2EXIT_LFPS       BIT(2)
+#define DWC3_GCTL_GBLHIBERNATIONEN  BIT(1)
+#define DWC3_GCTL_DSBLCLKGTNG       BIT(0)
+
+/* DEVTEN fields */
+#define DWC3_DEVTEN_L1L2L3EVTEN(n)  (((n) & 0x1f) << 12) /* [16:12] */
+#define DWC3_DEVTEN_VNDRDEVTSTRCVEDEN   BIT(12)
+#define DWC3_DEVTEN_EVNTOVERFLOWEN      BIT(11)
+#define DWC3_DEVTEN_CMDCMPLTEN          BIT(10)
+#define DWC3_DEVTEN_ERRTICERREN         BIT(9)
+#define DWC3_DEVTEN_SOFEN               BIT(7)
+#define DWC3_DEVTEN_U3L2L1SUSPEN        BIT(6)
+#define DWC3_DEVTEN_HIBERNATIONREQEVTEN BIT(5)
+#define DWC3_DEVTEN_WKUPEVTEN           BIT(4)
+#define DWC3_DEVTEN_ULSTCNGEN           BIT(3)
+#define DWC3_DEVTEN_CONNECTDONEEN       BIT(2)
+#define DWC3_DEVTEN_USBRSTEN            BIT(1)
+#define DWC3_DEVTEN_DISCONNEVTEN        BIT(0)
+
+/* GSTS (Global Status) bits */
+#define DWC3_GSTS_BUSERRADDRVLD     BIT(4)
+#define DWC3_GSTS_CSRTRANS          BIT(5)
+#define DWC3_GSTS_DEVICEINT         BIT(6)
 
 #define DWC3_DSTS_DEVCTRLHLT        BIT(22)
+#define DWC3_DSTS_USBLNKST_SHIFT    18
+#define DWC3_DSTS_USBLNKST_MASK     (0xf << 18)
 #define DWC3_DSTS_CONNECTSPD        (7 << 0)
 #define DWC3_DSTS_SUPERSPEED_PLUS   (5 << 0) /* DWC_usb31 only */
 #define DWC3_DSTS_SUPERSPEED        (4 << 0)
 #define DWC3_DSTS_HIGHSPEED         (0 << 0)
 #define DWC3_DSTS_FULLSPEED         BIT(0)
+
+/* GDBGFIFOSPACE fields */
+#define DWC3_GDBGFIFOSPACE_SPACE(n)     (((n) >> 16) & 0xffff)  /* [31:16] */
+#define DWC3_GDBGFIFOSPACE_NUM(n)       ((n) & 0x1f)            /* [4:0] 物理端点号 */
+#define DWC3_GDBGFIFOSPACE_TYPE(n)      (((n) << 5) & 0x1e0)    /* [8:5] FIFO类型：0=TXFIFO, 1=RXFIFO, 2=TXREQQ */
 
 /*
  * ============================================================================
@@ -235,6 +317,9 @@
 #define DWC3_TRBSTS_MISSED_ISOC         1
 #define DWC3_TRBSTS_SETUP_PENDING       2
 #define DWC3_TRB_STS_XFER_IN_PROG       4
+
+#define DWC3_NUM_EPS_MASK               (0x3f << 12)
+#define DWC3_NUM_EPS(hwparams3)         ((hwparams3 & (DWC3_NUM_EPS_MASK)) >> 12)
 
 /*
  * ============================================================================
@@ -443,6 +528,7 @@ struct ls_vhub_ep {
     bool wedge : 1;
     bool enabled : 1;
     bool transfer_started : 1;
+    bool delay_start : 1;
 };
 
 /*
@@ -487,6 +573,7 @@ struct ls_vhub_dev {
     struct ls_vhub_ctrl_ep *common_ep0;
     struct list_head ep_list;   /* ep0 + matched endpoints from pool */
     struct ls_vhub *vhub;
+    u8 delayed_status;
     u8 address;
     u8 port_index;
     u8 enabled;
@@ -587,6 +674,8 @@ struct ls_vhub {
     /* Shared DMA bounce buffer (512 bytes) for TRB alignment padding */
     void *bounce;
     dma_addr_t bounce_dma;
+
+    struct clk *clk;
 };
 
 /*
@@ -599,6 +688,48 @@ static inline struct device *vhub_ep_dev(struct ls_vhub_ep *ep)
 {
     return ep->dev ? ep->dev->udev : &ep->vhub->pdev->dev;
 }
+
+/*
+ * ============================================================================
+ *  Debug
+ * ============================================================================
+ */
+
+extern int ls_vhub_debug;
+
+#define vhub_dbg(dev, fmt, ...) \
+    do { \
+        if (ls_vhub_debug) \
+            dev_info(dev, fmt, ##__VA_ARGS__); \
+        else \
+            dev_dbg(dev, fmt, ##__VA_ARGS__); \
+    } while (0)
+
+#define vhub_dbg_vhub(vhub, fmt, ...) \
+    vhub_dbg(&(vhub)->pdev->dev, "[hub] " fmt, ##__VA_ARGS__)
+
+#define vhub_dbg_dev(dev, fmt, ...) \
+    vhub_dbg((dev)->udev, "[dev] " fmt, ##__VA_ARGS__)
+
+#define vhub_dbg_ep(ep, fmt, ...) \
+    vhub_dbg(vhub_ep_dev(ep), "[ep%u] " fmt, (ep)->number, ##__VA_ARGS__)
+
+#define vhub_dbg_ep_hex_dump(ep, prefix_str, buf, len) \
+    do { \
+        char __prefix[32]; \
+        scnprintf(__prefix, sizeof(__prefix), "[ep%u] %s", (ep)->number, prefix_str); \
+        vhub_dbg_hex_dump(vhub_ep_dev(ep), __prefix, buf, len); \
+    } while (0)
+
+#define vhub_dbg_hex_dump(dev, prefix_str, buf, len) \
+    do { \
+        if (ls_vhub_debug) \
+            print_hex_dump(KERN_INFO, prefix_str, DUMP_PREFIX_OFFSET, 16, 1, \
+                           buf, len, true); \
+        else \
+            print_hex_dump_debug(prefix_str, DUMP_PREFIX_OFFSET, 16, 1, \
+                                 buf, len, true); \
+    } while (0)
 
 static inline struct ls_vhub_req *next_request(struct list_head *list)
 {

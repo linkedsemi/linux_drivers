@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # 参数化 USB MSC Gadget（configfs）
 # 用法: ./setup_msc.sh <UDC_NAME> <BACKING_FILE>
 # 示例: ./setup_msc.sh "pcie-vhub:p1" /home/root/udisk.img
@@ -32,15 +32,15 @@ echo "--- 开始配置 USB MSC Gadget ---"
 echo "UDC:            ${UDC_NAME}"
 echo "Backing file:   ${BACKING_FILE}"
 echo "Gadget name:    ${GADGET_NAME}"
-echo "Image format:   8MB FAT16"
+echo "Image format:   16MB FAT16"
 
 # --------------------------
 # 创建 16MB FAT16 backing file（高兼容）
 # --------------------------
 if [ ! -f "${BACKING_FILE}" ]; then
-    echo "Backing file 不存在，创建 8MB FAT16 镜像..."
+    echo "Backing file 不存在，创建 16MB FAT16 镜像..."
     mkdir -p "$(dirname "${BACKING_FILE}")"
-    dd if=/dev/zero of="${BACKING_FILE}" bs=1M count=8
+    dd if=/dev/zero of="${BACKING_FILE}" bs=1M count=16
     mkfs.vfat -I -F 16 "${BACKING_FILE}"
 fi
 
@@ -101,7 +101,8 @@ echo "${BACKING_FILE}" > functions/mass_storage.usb0/lun.0/file
 # --------------------------
 mkdir -p configs/c.1/strings/0x409
 echo "Config 1: Mass Storage" > configs/c.1/strings/0x409/configuration
-echo 250 > configs/c.1/MaxPower
+echo 0xC0 > configs/c.1/bmAttributes
+echo 0 > configs/c.1/MaxPower
 
 ln -sfn "$(pwd)/functions/mass_storage.usb0" configs/c.1/mass_storage.usb0
 

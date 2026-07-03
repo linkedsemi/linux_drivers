@@ -1,8 +1,9 @@
 #include <linux/kernel.h>
 #include "vhub.h"
 
-int ls_vhub_ep_pool_init(struct ls_vhub_ep_pool *ep_pool, u8 ep_num)
+int ls_vhub_ep_pool_init(struct ls_vhub *vhub, u8 ep_num)
 {
+    struct ls_vhub_ep_pool *ep_pool = &vhub->ep_pool;
     struct ls_vhub_ep *ep;
     u16 map_idx;
     u8 mirror = ep_pool->map_table_num >> 1;
@@ -38,7 +39,8 @@ int ls_vhub_ep_pool_init(struct ls_vhub_ep_pool *ep_pool, u8 ep_num)
         ep_pool->map_table[map_idx].value = 0;
         /* ep bind map reg */
         ep->map = &ep_pool->map_table[map_idx];
-        pr_debug("ep = %d, map_idx = %d, map = %px\n", i, map_idx, ep->map);
+        ep->vhub = vhub;
+        vhub_dbg_vhub(vhub, "ep = %d, map_idx = %d, map = %px\n", i, map_idx, ep->map);
     }
 
     return 0;

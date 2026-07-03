@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 
 # 1. 检查参数：如果没有输入参数，显示用法并退出
 if [ -z "$1" ]; then
@@ -22,16 +22,16 @@ fi
 # 发送 HID report (核心转换函数)
 # -----------------------------------
 send_report() {
-    btn=$1
-    dx=$2
-    dy=$3
+    local btn=$1
+    local dx=$2
+    local dy=$3
     
-    # BusyBox 的 printf 支持 $(( )) 算术运算和 & 0xff 位运算
-    hex_btn=$(printf "%02x" $((btn & 0xff)))
-    hex_dx=$(printf "%02x" $((dx & 0xff)))
-    hex_dy=$(printf "%02x" $((dy & 0xff)))
+    # 巧妙处理负数：通过与 0xff 做位与运算，将负数转为 8 位补码十六进制
+    local hex_btn=$(printf "%02x" $((btn & 0xff)))
+    local hex_dx=$(printf "%02x" $((dx & 0xff)))
+    local hex_dy=$(printf "%02x" $((dy & 0xff)))
 
-    printf "\\x$hex_btn\\x$hex_dx\\x$hex_dy" > "$HID_DEV"
+    /usr/bin/printf "\x$hex_btn\x$hex_dx\x$hex_dy" > "$HID_DEV"
 }
 
 # -----------------------------------
@@ -41,44 +41,31 @@ send_report() {
 # 向右滑动
 slide_right() {
     echo ">>> 向右滑动"
-    i=0
-    while [ $i -lt 20 ]; do
+    for ((i=0; i<20; i++)); do
         send_report 0 10 0
-        # BusyBox 的 sleep 通常支持小数（如 0.01），如果报错请改为 sleep 1
-        sleep 0.01
-        i=$((i + 1))
+        usleep 10000
     done
 }
 
 # 向左滑动
 slide_left() {
     echo ">>> 向左滑动"
-    i=0
-    while [ $i -lt 20 ]; do
+    for ((i=0; i<20; i++)); do
         send_report 0 -10 0
-        sleep 0.01
-        i=$((i + 1))
+        usleep 10000
     done
 }
 
 # 画圆动作
 draw_circle() {
     echo ">>> 开始画圆"
-    
-    # 用空格分隔的字符串代替 Bash 数组
-    dx_list="0 3 7 10 10 10 7 3 0 -3 -7 -10 -10 -10 -7 -3"
-    dy_list="10 10 7 3 0 -3 -7 -10 -10 -10 -7 -3 0 3 7 10"
+    # 预设的 X/Y 位移序列，模拟 16 个点构成的圆轨迹
+    local dx_arr=(0 3 7 10 10 10 7 3 0 -3 -7 -10 -10 -10 -7 -3)
+    local dy_arr=(10 10 7 3 0 -3 -7 -10 -10 -10 -7 -3 0 3 7 10)
 
-    # 在 BusyBox 中通过循环和 awk 模拟数组遍历
-    idx=1
-    while [ $idx -le 16 ]; do
-        # 巧妙利用 awk 提取字符串中第 idx 个位置的数字
-        curr_dx=$(echo $dx_list | awk "{print \$$idx}")
-        curr_dy=$(echo $dy_list | awk "{print \$$idx}")
-
-        send_report 0 $curr_dx $curr_dy
-        sleep 0.02
-        idx=$((idx + 1))
+    for ((i=0; i<16; i++)); do
+        send_report 0 ${dx_arr[i]} ${dy_arr[i]}
+        usleep 20000
     done
 }
 
@@ -104,3 +91,5 @@ draw_circle
 send_report 0 0 0
 
 echo "所有测试动作已完成！"
+
+

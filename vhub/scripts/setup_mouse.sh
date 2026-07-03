@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 
 # --------------------------
 # 参数化 USB HID Gadget 脚本
@@ -58,6 +58,8 @@ echo -ne \\x05\\x01\\x09\\x02\\xa1\\x01\\x09\\x01\\xa1\\x00\\x05\\x09\\x19\\x01\
 # 5. 创建配置
 mkdir -p configs/c.1/strings/0x409
 echo "Config 1: HID Mouse" > configs/c.1/strings/0x409/configuration
+echo 0xC0 > configs/c.1/bmAttributes
+echo 0 > configs/c.1/MaxPower
 ln -s functions/hid.usb0 configs/c.1/
 
 # 6. 绑定到 UDC

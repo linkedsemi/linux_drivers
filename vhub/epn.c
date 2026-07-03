@@ -1,8 +1,6 @@
 #include <linux/dma-mapping.h>
 #include "vhub.h"
 
-static int ls_vhub_epn_kick_transfer(struct ls_vhub_ep *epn);
-
 static int ls_vhub_epn_xfer_complete(struct ls_vhub_ep *epn)
 {
     int ret = 0;
@@ -14,13 +12,16 @@ static int ls_vhub_epn_xfer_complete(struct ls_vhub_ep *epn)
     epn->transfer_started = 0;
     epn->res_idx = 0;
 
-    if (!req)
+    if (!req || !epn->enabled)
         return 0;
 
     trb = epn->trb->trb;
     remain = trb->size & DWC3_TRB_SIZE_MASK;
     req->request.actual = req->request.length - remain;
     req->request.status = 0;
+
+    vhub_dbg_ep(epn, "xfer complete: epn=%d actual=%d length=%d dir=%s\n",
+                epn->number, req->request.actual, req->request.length, req->dir ? "IN" : "OUT");
 
     if (req->chain) {
         trb++;
@@ -30,10 +31,8 @@ static int ls_vhub_epn_xfer_complete(struct ls_vhub_ep *epn)
     ls_vhub_ep_gadget_giveback(epn, req, 0);
 
     req = next_request(&epn->req_list);
-    if (req) {
-        /* prepare next */
+    if (req && epn->enabled)
         ret = ls_vhub_epn_kick_transfer(epn);
-    }
 
     return ret;
 }
@@ -46,13 +45,13 @@ int ls_vhub_epn_handle(struct ls_vhub *vhub, const union evt_buf *evt)
 
     switch (evt_type) {
     case DEPEVT_XferComplete:
-        dev_dbg(vhub_ep_dev(ep), "ls_vhub_epn_handle: XferComplete\n");
+        vhub_dbg_ep(ep, "handle: XferComplete\n");
         return ls_vhub_epn_xfer_complete(ep);
     case DEPEVT_XferNotReady:
-        dev_dbg(vhub_ep_dev(ep), "ls_vhub_epn_handle: XferNotReady\n");
+        vhub_dbg_ep(ep, "handle: XferNotReady\n");
         break;
     case DEPEVT_EPCmdCmplt:
-        dev_dbg(vhub_ep_dev(ep), "ls_vhub_epn_handle: EPCmdCmplt\n");
+        vhub_dbg_ep(ep, "handle: EPCmdCmplt\n");
         break;
     default:
         break;
@@ -89,22 +88,19 @@ static int ls_vhub_epn_disable(struct usb_ep *ep)
     unsigned long flags;
 
     ls_vhub_lock(vhub, &flags);
-    /* disable ep */
-    ls_vhub_ep_disable(epn);
-    /* stop transfer */
-    ls_vhub_ep_stop_transfer(epn);
 
+    ls_vhub_ep_stop_transfer(epn);
     epn->stall = 0;
     epn->wedge = 0;
-    list_del_init(&epn->endpoint.ep_list);
-    list_del_init(&epn->dev_node);
+    ls_vhub_ep_disable(epn);
+    if (epn->map)
+        epn->map->value = 0;
 
     while (!list_empty(&epn->req_list)) {
         struct ls_vhub_req *req = next_request(&epn->req_list);
         ls_vhub_ep_gadget_giveback(epn, req, -ESHUTDOWN);
     }
-    /* free epn */
-    ls_vhub_ep_free(&vhub->ep_pool, epn);
+
     ls_vhub_unlock(vhub, &flags);
 
     return 0;
@@ -155,7 +151,7 @@ static void ls_vhub_prepare_one_trb(struct ls_vhub_ep *epn, struct dwc3_trb *trb
     trb->ctrl |= DWC3_TRB_CTRL_HWO;
 }
 
-static int ls_vhub_epn_kick_transfer(struct ls_vhub_ep *epn)
+int ls_vhub_epn_kick_transfer(struct ls_vhub_ep *epn)
 {
     struct usb_ep *ep = &epn->endpoint;
     struct ls_vhub *vhub = epn->vhub;
@@ -173,7 +169,9 @@ static int ls_vhub_epn_kick_transfer(struct ls_vhub_ep *epn)
         req->dma_mapped = true;
     }
 
-    dev_dbg(vhub_ep_dev(epn), "kick_transfer number: %d, extra_trb: %d, rem = %d, maxp = %d, length = %d, internel = %d\n", epn->number, extra_trb, rem, maxp, req->request.length, req->internel);
+    vhub_dbg_ep(epn, "kick transfer: length=%d dir=%d extra_trb=%d sgs=%d\n",
+                req->request.length, req->dir, extra_trb, req->request.num_mapped_sgs);
+
     /* Prepare a normal TRB */
     if (req->dir || req->request.length) {
         ls_vhub_prepare_one_trb(epn, &epn->trb->trb[0], req->request.dma, req->request.length, extra_trb);
@@ -188,6 +186,7 @@ static int ls_vhub_epn_kick_transfer(struct ls_vhub_ep *epn)
     ret = ls_vhub_ep_start_transfer(epn, epn->number, epn->trb_dma, 0);
     if (ret) {
         /* stop transfer */
+        vhub_dbg_ep(epn, "kick transfer: start failed\n");
         ls_vhub_ep_stop_transfer(epn);
         ls_vhub_ep_gadget_giveback(epn, req, -ECONNRESET);
     }
@@ -204,13 +203,22 @@ int ls_vhub_epn_queue_req(struct ls_vhub_ep *epn, struct ls_vhub_req *req)
         goto out;
     }
 
+    vhub_dbg_ep(epn, "queue req: length=%d dir=%d\n", req->request.length, req->dir);
+
     req->request.actual = 0;
     req->request.status = -EINPROGRESS;
     list_add_tail(&req->node, &epn->req_list);
     if (next_request(&epn->req_list) != req) {
-        dev_dbg(vhub_ep_dev(epn), "port[%d], ep[%s] req list not empty\n", epn->dev ? epn->dev->port_index : 0, epn->endpoint.name);
+        vhub_dbg_ep(epn, "queue req: req list not empty\n");
         goto out;
     }
+
+    if (epn->stall || epn->wedge) {
+        vhub_dbg_ep(epn, "queue req: has stall\n");
+        epn->delay_start = true;
+        return 0;
+    }
+
     ret = ls_vhub_epn_kick_transfer(epn);
 
 out:
@@ -276,7 +284,7 @@ static int ls_vhub_epn_set_halt(struct usb_ep *ep, int value)
     struct ls_vhub *vhub = epn->vhub;
     int ret;
     unsigned long flags;
-    dev_dbg(vhub_ep_dev(epn), "ls_vhub_epn_set_halt %d\n", epn->number);
+    vhub_dbg_ep(epn, "set halt: value=%d\n", value);
 
     ls_vhub_lock(vhub, &flags);
     ret = ls_vhub_ep_set_halt(epn, value);
@@ -290,6 +298,8 @@ static int ls_vhub_epn_set_wedge(struct usb_ep *ep)
     struct ls_vhub *vhub = epn->vhub;
     int ret;
     unsigned long flags;
+
+    vhub_dbg_ep(epn, "set wedge\n");
 
     ls_vhub_lock(vhub, &flags);
     epn->wedge = 1;
@@ -314,13 +324,6 @@ int ls_vhub_epn_init(struct ls_vhub *vhub, struct ls_vhub_dev *dev, struct ls_vh
 {
     u8 dir_in = ep->number & 0x1;
 
-    /* layze alloc */
-    if (!ep->trb) {
-        ep->trb = dma_alloc_coherent(&vhub->pdev->dev, sizeof(struct ls_vhub_ep_trb), &ep->trb_dma, GFP_KERNEL);
-        if (!ep->trb)
-            return -ENOMEM;
-    }
-
     INIT_LIST_HEAD(&ep->req_list);
     INIT_LIST_HEAD(&ep->endpoint.ep_list);
     INIT_LIST_HEAD(&ep->dev_node);
@@ -329,8 +332,6 @@ int ls_vhub_epn_init(struct ls_vhub *vhub, struct ls_vhub_dev *dev, struct ls_vh
 
     if (dev) {
         ep->endpoint.name = ep->name;
-        /* insert dev node */
-        list_add_tail(&ep->dev_node, &dev->ep_list);
     }
 
     ep->endpoint.caps.type_control = false;
@@ -343,6 +344,8 @@ int ls_vhub_epn_init(struct ls_vhub *vhub, struct ls_vhub_dev *dev, struct ls_vh
     ep->common = false;
     ep->ctrl = false;
     ep->resource = false;
+    ep->delay_start = false;
+    ep->transfer_started = false;
     ep->dev = dev;
     ep->vhub = vhub;
 

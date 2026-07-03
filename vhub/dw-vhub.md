@@ -67,10 +67,26 @@ vhub 用于管理端口状态，提供设备插拔接口。vhub 占用5个物理
 | 9        | 0x84     | ep_map[3+15] | IN   | random                                 | 1~127 |
 | 10       | 0x5      | ep_map[4]    | OUT  | random                                 | 1~127 |
 | 11       | 0x85     | ep_map[4+15] | IN   | random                                 | 1~127 |
-| .        | .        | .            | .    | .                                      |       |
-| .        | .        | .            | .    | .                                      |       |
-| .        | .        | .            | .    | .                                      |       |
-| .        | .        | .            | .    | .                                      |       |
+| 12       | 0x6      | ep_map[5]    | OUT  | random                                 | 1~127 |
+| 13       | 0x86     | ep_map[5+15] | IN   | random                                 | 1~127 |
+| 14       | 0x7      | ep_map[6]    | OUT  | random                                 | 1~127 |
+| 15       | 0x87     | ep_map[6+15] | IN   | random                                 | 1~127 |
+| 16       | 0x8      | ep_map[7]    | OUT  | random                                 | 1~127 |
+| 17       | 0x88     | ep_map[7+15] | IN   | random                                 | 1~127 |
+| 18       | 0x9      | ep_map[8]    | OUT  | random                                 | 1~127 |
+| 19       | 0x89     | ep_map[8+15] | IN   | random                                 | 1~127 |
+| 20       | 0xA      | ep_map[9]    | OUT  | random                                 | 1~127 |
+| 21       | 0x8A     | ep_map[9+15] | IN   | random                                 | 1~127 |
+| 22       | 0xB      | ep_map[10]   | OUT  | random                                 | 1~127 |
+| 23       | 0x8B     | ep_map[10+15] | IN  | random                                 | 1~127 |
+| 24       | 0xC      | ep_map[11]   | OUT  | random                                 | 1~127 |
+| 25       | 0x8C     | ep_map[11+15] | IN  | random                                 | 1~127 |
+| 26       | 0xD      | ep_map[12]   | OUT  | random                                 | 1~127 |
+| 27       | 0x8D     | ep_map[12+15] | IN  | random                                 | 1~127 |
+| 28       | 0xE      | ep_map[13]   | OUT  | random                                 | 1~127 |
+| 29       | 0x8E     | ep_map[13+15] | IN  | random                                 | 1~127 |
+| 30       | 0xF      | ep_map[14]   | OUT  | random                                 | 1~127 |
+| 31       | 0x8F     | ep_map[14+15] | IN  | random                                 | 1~127 |
 
 按照 1:1 映射，端点池所操作的核心对象变为 ep_map 寄存器。每个端点绑定了映射该端点的 map 寄存器，如：
 
@@ -101,11 +117,14 @@ struct ls_vhub_ep
 
 ```
 vhub/
-├── dev.c   // 用于 usb_add_gadget_udc
-├── ep0.c   // 端点 0 的处理
-├── ep_pool.c // 端点池
-├── vhub.c  // vhub platform driver，初始化控制器，注册中断处理函数，hub 设备描述符，提供虚拟设备使用的接口
-└── vhub.h  // 对外暴漏的数据结构
+├── dev.c       // UDC 实现，usb_add_gadget_udc，处理设备级 EP0 标准请求
+├── ep0.c       // 控制端点 EP0 状态机（SETUP → DATA → STATUS）
+├── epn.c       // 非控制端点（bulk/interrupt），request 队列、TRB kick、scatter-gather
+├── ep_pool.c   // 物理端点池，管理 32 个端点的分配与释放
+├── vhub.c      // vhub platform driver，初始化 DWC3 控制器，中断处理，hub 描述符，端口管理
+├── vhub.h      // 对外暴露的数据结构
+├── vhub_def.h  // DWC3 寄存器偏移、位定义、TRB、event 等核心数据结构
+└── scripts/    // 测试脚本（setup_mouse.sh、mouse_test.sh 等）
 ```
 
 
