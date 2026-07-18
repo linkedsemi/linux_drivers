@@ -664,7 +664,7 @@ static int ls_pcie_mctp_probe(struct platform_device *pdev)
     struct dw_pcie_ob_atu_cfg atu = {
         .type = PCIE_ATU_TYPE_MSG,
         .code = 0x7f, // Use 0x7f as the message code for MSGD
-        .cpu_addr = msgd_tx_addr,
+        .parent_bus_addr = msgd_tx_addr,
         .size = pcie->pci.region_align, // Use region_align as the size for the MSGD ATU
     };
 
@@ -730,7 +730,7 @@ static struct platform_driver ls_pcie_mctp_driver = {
 		.of_match_table	= of_match_ptr(ls_pcie_mctp_match_table),
 	},
 	.probe	= ls_pcie_mctp_probe,
-	.remove_new	= ls_pcie_mctp_remove,
+	.remove	= ls_pcie_mctp_remove,
 };
 
 static int __init ls_pcie_mctp_init(void)

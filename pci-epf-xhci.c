@@ -107,7 +107,7 @@ static int pci_epf_xhci_bind(struct pci_epf *epf)
 		struct dw_pcie_ob_atu_cfg atu_cfg = {
 			.func_no = epf->func_no,
 			.type = PCIE_ATU_TYPE_MEM,
-			.cpu_addr = epf_xhci->hc_addr_range,
+			.parent_bus_addr = epf_xhci->hc_addr_range,
 			.pci_addr = 0x0,
 			.size = ls_pcie->pci.region_limit,
 		};

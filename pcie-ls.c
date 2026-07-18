@@ -329,7 +329,7 @@ int ls_pcie_set_outbound_atu(struct ls_pcie *pcie,struct dw_pcie_ob_atu_cfg *atu
         return ret;
     }
     set_bit(free_win, pci->ep.ob_window_map);
-	pci->ep.outbound_addr[free_win] = atu_cfg->cpu_addr;
+	pci->ep.outbound_addr[free_win] = atu_cfg->parent_bus_addr;
     return 0;
 }
 EXPORT_SYMBOL(ls_pcie_set_outbound_atu);
@@ -348,7 +348,7 @@ int ls_pcie_ep_set_rom_bar(struct ls_pcie *pcie,u8 func_no,dma_addr_t vbios_addr
 	u32 free_win = find_first_zero_bit(ep->ib_window_map, pci->num_ib_windows);
     dev_info(pci->dev, "Set ROM BAR: func_no=%d, atu_win=%d, vbios_addr=0x%llx, size=0x%x\n", func_no, free_win, vbios_addr, size);
 
-	int ret = dw_pcie_prog_ep_inbound_atu(pci,func_no,free_win,PCIE_ATU_TYPE_MEM,vbios_addr,ATU_ROM_BAR_IDX);
+	int ret = dw_pcie_prog_ep_inbound_atu(pci,func_no,free_win,PCIE_ATU_TYPE_MEM,vbios_addr,ATU_ROM_BAR_IDX,size);
     
     if (ret) {
         dev_err(pci->dev, "Failed to program inbound ATU\n");
@@ -704,7 +704,7 @@ MODULE_DEVICE_TABLE(of, ls_pcie_of_match);
 
 static struct platform_driver ls_pcie_driver = {
     .probe = ls_pcie_probe,
-    .remove_new = ls_pcie_remove,
+    .remove = ls_pcie_remove,
     .driver = {
         .name = "ls-pcie",
         .of_match_table = ls_pcie_of_match,
