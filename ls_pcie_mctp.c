@@ -26,9 +26,14 @@
 #define MCTP_RX_FIFO_WARN_LEVEL_OFFSET 0x3c
 #define MCTP_RX_ATU_MATCH_MASK_OFFSET 0x40
 #define MCTP_RX_FIFO_DATA0_OFFSET 0x44
-#define MCTP_RX_DATA0_LENGTH_MASK GENMASK(9,0)
+#define MCTP_RX_DATA0_ROUTE_TYPE_MASK GENMASK(2,0)
+#define MCTP_RX_DATA0_LENGTH_HIGH_MASK GENMASK(1,0)
 #define MCTP_RX_FIFO_DATA1_OFFSET 0x48
 #define MCTP_RX_FIFO_INT_OFFSET 0x4c
+#define MCTP_RX_FIFO_INT_STT_MASK GENMASK(20,18)
+#define MCTP_RX_FIFO_FULL_INT_STT_BIT BIT(18)
+#define MCTP_RX_FIFO_EMPTY_INT_STT_BIT BIT(19)
+#define MCTP_RX_FIFO_WARN_LEVEL_INT_STT_BIT BIT(20)
 #define MCTP_RX_FIFO_FULL_INT_MASK BIT(12)
 #define MCTP_RX_FIFO_EMPTY_INT_MASK BIT(13)
 #define MCTP_RX_FIFO_WARN_LEVEL_INT_MASK BIT(14)
@@ -41,8 +46,28 @@
 #define PCIE_VDM_HDR_SIZE_DW (PCIE_VDM_HDR_SIZE / 4)
 #define PCIE_MCTP_MIN_PACKET_SIZE (PCIE_VDM_HDR_SIZE + 4)
 
+#define MCTP_MSG_TYPE_CONTROL 0x00
+#define MCTP_MSG_TYPE_MASK GENMASK(6, 0)
+#define MCTP_TAG_OWNER BIT(3)
+#define MCTP_CTRL_HDR_RQ BIT(7)
+#define MCTP_CTRL_CMD_SET_ENDPOINT_ID 0x01
+#define MCTP_CTRL_CMD_GET_ENDPOINT_ID 0x02
+#define MCTP_CTRL_CMD_ENDPOINT_DISCOVERY 0x0c
+#define MCTP_CTRL_CC_SUCCESS 0x00
+#define PCIE_VDM_ROUTE_TYPE_MASK GENMASK(2, 0)
+
 #define MCTP_EID_INFO_MAX 256
+#define MCTP_PAYLOAD_SIZE(hdr) (4*(((((uint8_t *)hdr)[2] & MCTP_RX_DATA0_LENGTH_HIGH_MASK) << 8) | ((uint8_t *)hdr)[3]))
+#define IATU_REGION_CTRL2_OFF_OUTBOUND_0_TAGMASK 0xff00
+#define IATU_REGION_CTRL2_OFF_OUTBOUND_0_TAGPOS 8
+
 const phys_addr_t msgd_tx_addr = 0xFFFFFFFFFFFF0000ULL; // Use the last 64KB of the 64-bit address space for MSGD
+
+enum mctp_pcie_vdm_route_type {
+	MCTP_PCIE_VDM_ROUTE_TO_RC = 0,
+	MCTP_PCIE_VDM_ROUTE_BY_ID = 2,
+	MCTP_PCIE_VDM_BROADCAST_FROM_RC = 3,
+};
 
 enum mctp_address_type {
 	MCTP_GENERIC_ADDR_FORMAT = 0,
@@ -108,6 +133,7 @@ struct ls_pcie_mctp {
     u16 rx_ring_count;
     u16 rx_idx;
     u8 own_eid;
+    u8 outbound_atu_idx;
 };
 
 static int ls_pcie_mctp_open(struct inode *inode, struct file *file)
@@ -365,7 +391,7 @@ static long ls_pcie_mctp_ioctl(struct file *file,unsigned int cmd,unsigned long 
     struct ls_pcie_mctp_client *client = file->private_data;
     struct ls_pcie_mctp *priv = client->priv;
     void __user *userbuf = (void __user *)arg;
-    int ret;
+    int ret = 0;
 	switch (cmd) {
 	case ASPEED_MCTP_IOCTL_FILTER_EID:
 		ret = ls_mctp_filter_eid(priv, userbuf);
@@ -419,7 +445,7 @@ static long ls_pcie_mctp_ioctl(struct file *file,unsigned int cmd,unsigned long 
 		dev_err(priv->dev, "Command not found\n");
 		ret = -ENOTTY;
 	}
-    return 0;
+    return ret;
 }
 
 static __poll_t ls_pcie_mctp_poll(struct file *file,struct poll_table_struct *pt)
@@ -471,47 +497,203 @@ static struct ls_pcie_mctp_client *find_rx_client(struct ls_pcie_mctp *priv, str
 
 static void print_rx_pkt(struct device *dev, struct mctp_pcie_rx_packet *rx_pkt)
 {
-    dev_info(dev, "Received MCTP packet: HDR[0]=0x%x, HDR[1]=0x%x, Payload[0]=0x%x\n",
-        rx_pkt->hdr[0], rx_pkt->hdr[1], rx_pkt->payload[0]);
+    uint8_t *hdr = (uint8_t *)rx_pkt->hdr;
+    uint8_t *payload = (uint8_t *)rx_pkt->payload;
+
+    printk(KERN_INFO "mctp rx"
+        "  %2.2x %2.2x %2.2x %2.2x"
+        "  %2.2x %2.2x %2.2x %2.2x"
+        "  %2.2x %2.2x %2.2x %2.2x"
+        "  %2.2x %2.2x %2.2x %2.2x",
+        hdr[0], hdr[1], hdr[2], hdr[3],
+        hdr[4], hdr[5], hdr[6], hdr[7],
+        hdr[8], hdr[9], hdr[10], hdr[11],
+        hdr[12], hdr[13], hdr[14], hdr[15]);
+    for (int i = 0; i < MCTP_PAYLOAD_SIZE(hdr); i++) {
+        printk(KERN_CONT " %2.2x", payload[i]);
+    }
+    printk(KERN_CONT "\n");
 }
+
+static void print_tx_pkt(struct device *dev, struct mctp_pcie_tx_packet *tx_pkt)
+{
+    uint8_t *hdr = (uint8_t *)tx_pkt->hdr;
+    uint8_t *payload = (uint8_t *)tx_pkt->payload;
+
+    printk(KERN_INFO "mctp tx"
+        "  %2.2x %2.2x %2.2x %2.2x"
+        "  %2.2x %2.2x %2.2x %2.2x"
+        "  %2.2x %2.2x %2.2x %2.2x"
+        "  %2.2x %2.2x %2.2x %2.2x",
+        hdr[0], hdr[1], hdr[2], hdr[3],
+        hdr[4], hdr[5], hdr[6], hdr[7],
+        hdr[8], hdr[9], hdr[10], hdr[11],
+        hdr[12], hdr[13], hdr[14], hdr[15]);
+    for (int i = 0; i < tx_pkt->size; i++) {
+        printk(KERN_CONT " %2.2x", payload[i]);
+    }
+    printk(KERN_CONT "\n");
+}
+
+#if defined(DEBUG_MCTP_DISCOVERY)
+static int ls_mctp_queue_ctrl_response(struct ls_pcie_mctp *priv,
+                                       struct mctp_pcie_rx_packet *rx_pkt,
+                                       u16 rx_data_len)
+{
+    struct ls_pcie *pcie = priv->pcie;
+    struct device *pcie_dev = pcie->pci.dev;
+    struct mctp_pcie_tx_packet *tx_pkt;
+    unsigned long flags;
+    u8 *req_hdr;
+    u8 *req_data;
+    u8 *resp_hdr;
+    u8 *resp_data;
+    u8 cmd;
+    u32 resp_data_len;
+
+    req_hdr = (u8 *)rx_pkt->hdr;
+    req_data = (u8 *)rx_pkt->payload;
+    if ((req_data[0] & MCTP_MSG_TYPE_MASK) != MCTP_MSG_TYPE_CONTROL) {
+        dev_err(priv->dev, "Invalid message type\n");
+        return 0;
+    }
+
+    if (!(req_data[1] & MCTP_CTRL_HDR_RQ)) {
+        dev_err(priv->dev, "Invalid control header request: 0x%2.2x\n", req_data[1]);
+        return 0;
+    }
+
+    cmd = req_data[2];
+    if (cmd != MCTP_CTRL_CMD_ENDPOINT_DISCOVERY
+        && cmd != MCTP_CTRL_CMD_SET_ENDPOINT_ID
+        && cmd != MCTP_CTRL_CMD_GET_ENDPOINT_ID) {
+        dev_err(priv->dev, "Invalid command\n");
+        return 0;
+    }
+
+    tx_pkt = kzalloc(sizeof(*tx_pkt), GFP_ATOMIC);
+    if (!tx_pkt) {
+        dev_err(priv->dev, "Failed to allocate memory for tx packet\n");
+        return -ENOMEM;
+    }
+
+    tx_pkt->payload = dma_alloc_coherent(pcie_dev, rx_data_len,
+                                         &tx_pkt->payload_dma_addr,
+                                         GFP_ATOMIC);
+    if (!tx_pkt->payload) {
+        dev_err(priv->dev, "Failed to allocate memory for tx payload\n");
+        kfree(tx_pkt);
+        return -ENOMEM;
+    }
+
+    memcpy(tx_pkt->hdr, rx_pkt->hdr, sizeof(tx_pkt->hdr));
+    resp_hdr = (u8 *)tx_pkt->hdr;
+    resp_data = (u8 *)tx_pkt->payload->payload;
+    memset(resp_data, 0, sizeof(*tx_pkt->payload));
+
+    /* target bdf */
+    resp_hdr[4] = req_hdr[8];
+    resp_hdr[5] = req_hdr[9];
+    resp_hdr[8] = req_hdr[4];
+    resp_hdr[9] = req_hdr[5];
+
+    /* MCTP transport header */
+    resp_hdr[13] = req_hdr[14]; /* dst eid */
+    resp_hdr[14] = 0;
+    resp_hdr[15] &= ~MCTP_TAG_OWNER;
+
+    /* MCTP control header */
+    resp_data[0] = req_data[0];
+    resp_data[1] = req_data[1] & ~MCTP_CTRL_HDR_RQ;
+    resp_data[2] = req_data[2];
+    resp_data[3] = MCTP_CTRL_CC_SUCCESS;
+
+    resp_hdr[0] &= ~MCTP_RX_DATA0_ROUTE_TYPE_MASK;
+    if (cmd == MCTP_CTRL_CMD_SET_ENDPOINT_ID) {
+        if (rx_data_len >= MCTP_TRANSPORT_HDR_SIZE + 4 && req_data[4] != 0) {
+            priv->own_eid = req_data[4];
+        }
+        resp_hdr[0] |= MCTP_PCIE_VDM_ROUTE_BY_ID;
+        resp_hdr[6] = 0x10;
+        resp_data[4] = 0x00;
+        resp_data[5] = priv->own_eid;
+        resp_data[6] = 0x00;
+        resp_data[7] = 0x00;
+        resp_data_len = 8;
+        dev_info(priv->dev, "MCTP_CTRL_CMD_SET_ENDPOINT_ID: own_eid=%d\n", priv->own_eid);
+    } else if (cmd == MCTP_CTRL_CMD_GET_ENDPOINT_ID) {
+        resp_hdr[0] |= MCTP_PCIE_VDM_ROUTE_BY_ID;
+        resp_hdr[6] = 0x10;
+        resp_data[4] = 0x00;
+        resp_data[5] = 0x00;
+        resp_data[6] = 0x00;
+        resp_data[7] = 0x00;
+        resp_data_len = 8;
+    } else if (cmd == MCTP_CTRL_CMD_ENDPOINT_DISCOVERY) {
+        /* Route discovery response to Root Complex (R_RC = 0). */
+        resp_hdr[0] |= MCTP_PCIE_VDM_ROUTE_TO_RC;
+        resp_data_len = 4;
+    }
+
+    tx_pkt->size = resp_data_len;
+    resp_hdr[3] = resp_data_len / 4;
+
+    print_tx_pkt(priv->dev, tx_pkt);
+    list_add_tail(&tx_pkt->head, &priv->tx_q);
+    wake_up_interruptible(&priv->tx_thread_wait_queue);
+
+    return 0;
+}
+#endif /* DEBUG_MCTP_DISCOVERY */
 
 static irqreturn_t ls_pcie_mctp_irq(int irq, void *arg)
 {
     struct ls_pcie_mctp *priv = arg;
     struct ls_pcie *pcie = priv->pcie;
-    u32 int_stat;
+    u32 int_reg;
     unsigned long flags;
     irqreturn_t ret = IRQ_NONE;
     while(1)
     {
-        int err = regmap_read(pcie->pipesys_cfg,priv->rx_reg_offset+MCTP_RX_FIFO_INT_OFFSET,&int_stat);
+        int err = regmap_read(pcie->pipesys_cfg,priv->rx_reg_offset+MCTP_RX_FIFO_INT_OFFSET,&int_reg);
         BUG_ON(err);
-        if(int_stat == 0)
+        if((int_reg & MCTP_RX_FIFO_INT_STT_MASK) == 0)
         {
             break;
         }
-        dev_info(priv->dev, "MCTP IRQ: int_stat=0x%x\n", int_stat);
+        dev_info(priv->dev, "MCTP IRQ: int_reg=0x%x\n", int_reg);
         ret = IRQ_HANDLED;
-        if(int_stat & MCTP_RX_FIFO_WARN_LEVEL_INT_MASK){
-            u8 fifo_lvl = int_stat & MCTP_RX_FIFO_LEVEL_MASK;
+        if(int_reg & MCTP_RX_FIFO_WARN_LEVEL_INT_STT_BIT){
+            u8 fifo_lvl = int_reg & MCTP_RX_FIFO_LEVEL_MASK;
             while(fifo_lvl--)
             {
                 u16 length;
                 struct mctp_pcie_rx_packet *rx_pkt = list_first_entry(&priv->rx_packet_free_list, struct mctp_pcie_rx_packet, head);
                 BUG_ON(!rx_pkt);
                 err = regmap_read(pcie->pipesys_cfg, priv->rx_reg_offset + MCTP_RX_FIFO_DATA0_OFFSET, &rx_pkt->hdr[0]);
-                length = 4*(rx_pkt->hdr[0] & MCTP_RX_DATA0_LENGTH_MASK) + 8;
                 BUG_ON(err);
+                rx_pkt->hdr[0] = be32_to_cpu(rx_pkt->hdr[0]);
+                uint8_t *hdr = (uint8_t *)&rx_pkt->hdr[0];
+                length = MCTP_PAYLOAD_SIZE(hdr) + 8;
                 err = regmap_read(pcie->pipesys_cfg, priv->rx_reg_offset + MCTP_RX_FIFO_DATA1_OFFSET, &rx_pkt->hdr[1]);
                 BUG_ON(err);
+                rx_pkt->hdr[1] = be32_to_cpu(rx_pkt->hdr[1]);
                 err = regmap_write(pcie->pipesys_cfg, priv->rx_reg_offset + MCTP_RX_FIFO_CTRL_OFFSET, MCTP_RX_FIFO_POP_BIT);
                 BUG_ON(err);
                 dma_sync_single_for_cpu(pcie->pci.dev, priv->rx_dma_handle + priv->rx_idx*CBUF_INCR_SIZE(RX_CBUF_INCR),
                         CBUF_INCR_SIZE(RX_CBUF_INCR), DMA_FROM_DEVICE);
+                // TODO: check mtu
                 memcpy(&rx_pkt->hdr[2], priv->rx_circular_buffer + priv->rx_idx*CBUF_INCR_SIZE(RX_CBUF_INCR), length);
+                dma_sync_single_for_device(pcie->pci.dev, priv->rx_dma_handle + priv->rx_idx*CBUF_INCR_SIZE(RX_CBUF_INCR),
+                        CBUF_INCR_SIZE(RX_CBUF_INCR), DMA_FROM_DEVICE);
                 priv->rx_idx = (priv->rx_idx + 1) % priv->rx_ring_count;
                 struct ls_pcie_mctp_client *client;
                 print_rx_pkt(priv->dev, rx_pkt);
+#if defined(DEBUG_MCTP_DISCOVERY)
+                if (length >= 8) {
+                    ls_mctp_queue_ctrl_response(priv, rx_pkt, length - 8);
+                }
+#endif
                 client = find_rx_client(priv, rx_pkt);
                 if(client)
                 {
@@ -527,10 +709,25 @@ static irqreturn_t ls_pcie_mctp_irq(int irq, void *arg)
     return ret;
 }
 
+void dw_pcie_outbound_atu_type_set(struct dw_pcie *pci, int index, int type);
+void dw_pcie_outbound_atu_target_set(struct dw_pcie *pci, int index, u32 lower_target, u32 upper_target);
+void dw_pcie_outbound_atu_tag_set(struct dw_pcie *pci, int index, u32 tag);
 static void mctp_pkt_tx(struct ls_pcie_mctp *priv, struct mctp_pcie_tx_packet *tx_pkt)
 {
-    regmap_write(priv->pcie->pipesys_cfg, priv->tx_reg_offset + 4, tx_pkt->hdr[2]);
-    regmap_write(priv->pcie->pipesys_cfg, priv->tx_reg_offset, tx_pkt->hdr[3]);
+#if 0
+    tx_pkt->hdr[2] = 0x5aa50000;
+    tx_pkt->hdr[3] = 0x00005aa5;
+    tx_pkt->size = 256;
+    for (int i = 0; i < tx_pkt->size / 4; i++) {
+        tx_pkt->payload->payload[i] = 0x10000000 + i;
+    }
+#endif
+    uint8_t type = PCIE_ATU_TYPE_MSG | (tx_pkt->hdr[0] & MCTP_RX_DATA0_ROUTE_TYPE_MASK);
+    dw_pcie_outbound_atu_type_set(&priv->pcie->pci, priv->outbound_atu_idx, type); //set message routing subfield
+    dw_pcie_outbound_atu_target_set(&priv->pcie->pci, priv->outbound_atu_idx, cpu_to_be32(tx_pkt->hdr[3]), cpu_to_be32(tx_pkt->hdr[2]));
+    dw_pcie_outbound_atu_tag_set(&priv->pcie->pci, priv->outbound_atu_idx, ((uint8_t *)tx_pkt->hdr)[6]);
+    // regmap_write(priv->pcie->pipesys_cfg, priv->tx_reg_offset + 4, tx_pkt->hdr[2]);
+    // regmap_write(priv->pcie->pipesys_cfg, priv->tx_reg_offset, tx_pkt->hdr[3]);
     ls_pcie_dma_read_write(priv->dma_write_chan, msgd_tx_addr, tx_pkt->payload_dma_addr, 
         tx_pkt->size, NULL, NULL, &priv->tx_completion, false);
 }
@@ -669,11 +866,11 @@ static int ls_pcie_mctp_probe(struct platform_device *pdev)
     };
 
     ret = ls_pcie_set_outbound_atu(pcie, &atu);
-    if (ret) {
+    if (ret<0) {
         dev_err(&pdev->dev, "Failed to set MSGD outbound ATU\n");
         goto clear_ib_atu;
     }
-
+    priv->outbound_atu_idx = ret;
     priv->dma_write_chan = ls_pcie_request_dma_chan(pcie, true);
     if (!priv->dma_write_chan) {
         dev_err(&pdev->dev, "Failed to request DMA write channel\n");
@@ -697,6 +894,7 @@ static int ls_pcie_mctp_probe(struct platform_device *pdev)
 
     regmap_write(pcie->pipesys_cfg, priv->rx_reg_offset + MCTP_RX_ATU_MATCH_MASK_OFFSET, 0xffffffff);
     regmap_write(pcie->pipesys_cfg, priv->rx_reg_offset + MCTP_RX_FIFO_CTRL_OFFSET, MCTP_RX_FIFO_WCLR_BIT | MCTP_RX_FIFO_RCLR_BIT);
+    regmap_write(pcie->pipesys_cfg, priv->rx_reg_offset + MCTP_RX_FIFO_WARN_LEVEL_OFFSET, 0x1);
     regmap_write(pcie->pipesys_cfg, priv->rx_reg_offset + MCTP_RX_FIFO_INT_OFFSET, MCTP_RX_FIFO_WARN_LEVEL_INT_MASK);
     priv->tx_thread = kthread_run(tx_thread_func, priv, "ls_pcie_mctp_tx_thread@%llx", rx_res->start);
     if (IS_ERR(priv->tx_thread)) {

@@ -112,7 +112,7 @@ static int pci_epf_xhci_bind(struct pci_epf *epf)
 			.size = ls_pcie->pci.region_limit,
 		};
 		ret = ls_pcie_set_outbound_atu(ls_pcie, &atu_cfg);
-		if(ret) {
+		if(ret<0) {
 			dev_err(dev, "Failed to set outbound ATU for xhci_hc\n");
 			goto clear_bar;
 		}
