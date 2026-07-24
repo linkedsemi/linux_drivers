@@ -154,77 +154,57 @@ static int count_clients_in_dt(struct device_node *controller_dn)
     for_each_node_with_property(client_dn,"mboxes") {
 		if (!of_device_is_available(client_dn))
 			continue;
-        count++;
-        // int num = of_count_phandle_with_args(client_dn,
-		// 				"mboxes", "#mbox-cells");
-        // for(int i = 0; i<num; ++i)
-        // {
-        //     struct of_phandle_args args;
-        //     if (of_parse_phandle_with_args(client_dn, "mboxes",
-        //                                 "#mbox-cells", i, &args))
-        //         continue;
-        //     if(args.np == controller_dn) {
-        //         count++;
-        //     }
-        //     of_node_put(args.np);
-        // }
+        struct of_phandle_args args;
+        if (of_parse_phandle_with_args(client_dn, "mboxes", "#mbox-cells", 0, &args))
+            continue;
+        if(args.np == controller_dn) {
+            count++;
+        }
+        of_node_put(args.np);
     }
     return count;
 }
 
-static int collect_mbox_channels_info(struct ls_mbox_priv *priv,struct resource *res)
+static void *mbox_chan_info_assign(struct chan_info *ch,void *mem)
+{
+    ch->env = mem;
+    return mem + ALIGN(sizeof(struct mbox_fifo_env) + ch->width * ch->depth, 4);
+}
+
+static void collect_mbox_channels_info(struct ls_mbox_priv *priv, struct device_node *controller_dn, struct resource *res)
 {
     struct device_node *client_dn;
     for_each_node_with_property(client_dn,"mboxes") {
 		if (!of_device_is_available(client_dn))
 			continue;
-        int tx = of_property_match_string(client_dn,"mbox-names","tx");
-        int rx = of_property_match_string(client_dn,"mbox-names","rx");
-        struct of_phandle_args tx_args,rx_args;
-        if(of_parse_phandle_with_args(client_dn,"mboxes","#mbox-cells",tx,&tx_args))
-        {
-            dev_err(priv->mbox.dev,"mbox %s tx args error\n",client_dn->name);
-            return -EINVAL;
-        }
-        of_node_put(tx_args.np);
-        if(of_parse_phandle_with_args(client_dn,"mboxes","#mbox-cells",rx,&rx_args))
-        {
-            dev_err(priv->mbox.dev,"mbox %s rx args error\n",client_dn->name);
-            return -EINVAL;
-        }
-        of_node_put(rx_args.np);
-        if(tx_args.args[0]>=priv->mbox.num_chans || rx_args.args[0]>=priv->mbox.num_chans)
-        {
-            return -EINVAL;
-        }
-        priv->ch_info[tx_args.args[0]].tx.width = tx_args.args[1];
-        priv->ch_info[tx_args.args[0]].tx.depth = tx_args.args[2];
-        priv->ch_info[rx_args.args[0]].rx.width = rx_args.args[1];
-        priv->ch_info[rx_args.args[0]].rx.depth = rx_args.args[2];
-        dev_info(priv->mbox.dev,"tx channel %d, width %d, depth %d, rx channel %d, width %d, depth %d\n",
-            tx_args.args[0],tx_args.args[1],tx_args.args[2],rx_args.args[0],rx_args.args[1],rx_args.args[2]);
+        struct of_phandle_args args;
+        if(of_parse_phandle_with_args(client_dn,"mboxes","#mbox-cells",0,&args))
+            continue;
+        of_node_put(args.np);
+        if(args.np != controller_dn || args.args[0]>=priv->mbox.num_chans)
+            continue;
+        priv->ch_info[args.args[0]].tx.width = args.args[1];
+        priv->ch_info[args.args[0]].tx.depth = args.args[2];
+        priv->ch_info[args.args[0]].rx.width = args.args[3];
+        priv->ch_info[args.args[0]].rx.depth = args.args[4];
+        dev_info(priv->mbox.dev,"channel %d, tx width %d, tx depth %d, rx width %d, rx depth %d\n",
+            args.args[0],args.args[1],args.args[2],args.args[3],args.args[4]);
     }
     void *mem = devm_ioremap_resource(priv->mbox.dev,res);
-    for(int i=0; i<priv->mbox.num_chans; ++i)
-    {
-        priv->ch_info[i].tx.env = mem;
+    for(int i=0; i<priv->mbox.num_chans; ++i) {
         if(priv->ch_info[i].tx.width != ((struct mbox_fifo_env *)mem)->item_size ||
             priv->ch_info[i].tx.depth != ((struct mbox_fifo_env *)mem)->length)
         {
             dev_err(priv->mbox.dev,"mbox channel %d tx params incompatible\n",i);
-            return -EINVAL;
         }
-        mem += ALIGN(sizeof(struct mbox_fifo_env) + priv->ch_info[i].tx.width * priv->ch_info[i].tx.depth,4);
-        priv->ch_info[i].rx.env = mem;
-        mem += ALIGN(sizeof(struct mbox_fifo_env) + priv->ch_info[i].rx.width * priv->ch_info[i].rx.depth,4);
+        mem = mbox_chan_info_assign(&priv->ch_info[i].tx,mem);
         if(priv->ch_info[i].rx.width != ((struct mbox_fifo_env *)mem)->item_size ||
             priv->ch_info[i].rx.depth != ((struct mbox_fifo_env *)mem)->length)
         {
             dev_err(priv->mbox.dev,"mbox channel %d rx params incompatible\n",i);
-            return -EINVAL;
-        }    
+        }
+        mem = mbox_chan_info_assign(&priv->ch_info[i].rx,mem);
     }
-    return 0;
 }
 
 static struct mbox_chan *ls_mbox_xlate(struct mbox_controller *mbox,const struct of_phandle_args *sp)
@@ -268,11 +248,7 @@ static int ls_mbox_probe(struct platform_device *pdev)
         return -EINVAL;
     }
 
-    if(collect_mbox_channels_info(priv,res))
-    {
-        dev_err(dev, "Failed to get ls-mbox channels info\n");
-        return -EINVAL;
-    }
+    collect_mbox_channels_info(priv,dev->of_node,res);
 
     if(of_property_read_u32(dev->of_node,"tx-trigger-offset",&priv->tx_trigger_offset))
     {
