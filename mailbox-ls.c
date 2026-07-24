@@ -9,17 +9,10 @@
 #include <linux/platform_device.h>
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
-
-struct mbox_fifo_env {
-    u32 buf;
-    u16 rd_idx;
-    u16 wr_idx;
-    u16 length;
-    u16 item_size;
-};
+#include "lock_free_fifo.h"
 
 struct chan_info {
-    struct mbox_fifo_env *env;
+    struct lf_fifo_env *env;
     u16 width;
     u16 depth;
 };
@@ -47,34 +40,12 @@ struct ls_mbox_priv {
 
 static inline void *chan_buf(struct chan_info *info)
 {
-    return (void *)info->env + sizeof(struct mbox_fifo_env);
-}
-
-static inline bool mbox_fifo_full(struct mbox_fifo_env *env)
-{
-    return abs(env->wr_idx-env->rd_idx) == env->length;
-}
-
-static inline bool mbox_fifo_empty(struct mbox_fifo_env *env)
-{
-    return env->wr_idx == env->rd_idx;
+    return (void *)info->env + sizeof(struct lf_fifo_env);
 }
 
 static bool tx_data_put(struct chan_info *info,void *data)
 {
-    if(mbox_fifo_full(info->env)) {
-        return false;
-    } else {
-        struct mbox_fifo_env *ptr = info->env;
-        void *buf = chan_buf(info);
-        memcpy(buf + ptr->item_size * GET_WR_IDX(ptr), data, ptr->item_size);
-        if(ptr->wr_idx + 1 == 2*ptr->length) {
-            ptr->wr_idx = 0;
-        } else {
-            ptr->wr_idx = ptr->wr_idx + 1;
-        }
-        return true;
-    }
+    return lf_fifo_data_put(info->env,chan_buf(info),data);
 }
 
 static int ls_mbox_send_data(struct mbox_chan *chan, void *data)
@@ -103,24 +74,7 @@ static const struct mbox_chan_ops ls_mbox_ops = {
 
 static bool rx_data_peek(struct chan_info *info,void **data)
 {
-    if(mbox_fifo_empty(info->env)) {
-        return false;
-    } else {
-        struct mbox_fifo_env *ptr = info->env;
-        void *buf = chan_buf(info);
-        *data = buf + ptr->item_size * GET_RD_IDX(ptr);
-        return true;
-    }
-}
-
-static void rx_data_drop(struct chan_info *info)
-{
-    struct mbox_fifo_env *ptr = info->env;
-    if (ptr->rd_idx + 1 == 2 * ptr->length) {
-        ptr->rd_idx = 0;
-    } else {
-        ptr->rd_idx = ptr->rd_idx + 1;
-    }
+    return lf_fifo_data_peek(info->env,chan_buf(info),data);
 }
 
 static void mbox_rx(struct ls_mbox_priv *priv,int ch_idx)
@@ -129,7 +83,7 @@ static void mbox_rx(struct ls_mbox_priv *priv,int ch_idx)
     while(1) {
         if(rx_data_peek(&priv->ch_info[ch_idx].rx, &data)) {
             mbox_chan_received_data(&priv->mbox.chans[ch_idx],data);
-            rx_data_drop(&priv->ch_info[ch_idx].rx);
+            lf_fifo_data_drop(priv->ch_info[ch_idx].rx.env);
         }else {
             break;
         }
@@ -168,7 +122,7 @@ static int count_clients_in_dt(struct device_node *controller_dn)
 static void *mbox_chan_info_assign(struct chan_info *ch,void *mem)
 {
     ch->env = mem;
-    return mem + ALIGN(sizeof(struct mbox_fifo_env) + ch->width * ch->depth, 4);
+    return mem + ALIGN(sizeof(struct lf_fifo_env) + ch->width * ch->depth, 4);
 }
 
 static void collect_mbox_channels_info(struct ls_mbox_priv *priv, struct device_node *controller_dn, struct resource *res)
@@ -192,14 +146,14 @@ static void collect_mbox_channels_info(struct ls_mbox_priv *priv, struct device_
     }
     void *mem = devm_ioremap_resource(priv->mbox.dev,res);
     for(int i=0; i<priv->mbox.num_chans; ++i) {
-        if(priv->ch_info[i].tx.width != ((struct mbox_fifo_env *)mem)->item_size ||
-            priv->ch_info[i].tx.depth != ((struct mbox_fifo_env *)mem)->length)
+        if(priv->ch_info[i].tx.width != ((struct lf_fifo_env *)mem)->item_size ||
+            priv->ch_info[i].tx.depth != ((struct lf_fifo_env *)mem)->length)
         {
             dev_err(priv->mbox.dev,"mbox channel %d tx params incompatible\n",i);
         }
         mem = mbox_chan_info_assign(&priv->ch_info[i].tx,mem);
-        if(priv->ch_info[i].rx.width != ((struct mbox_fifo_env *)mem)->item_size ||
-            priv->ch_info[i].rx.depth != ((struct mbox_fifo_env *)mem)->length)
+        if(priv->ch_info[i].rx.width != ((struct lf_fifo_env *)mem)->item_size ||
+            priv->ch_info[i].rx.depth != ((struct lf_fifo_env *)mem)->length)
         {
             dev_err(priv->mbox.dev,"mbox channel %d rx params incompatible\n",i);
         }
