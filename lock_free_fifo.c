@@ -66,5 +66,5 @@ u16 lf_fifo_data_amount(struct lf_fifo_env *ptr)
     }
 }
 EXPORT_SYMBOL(lf_fifo_data_amount);
-
+MODULE_DESCRIPTION("lock free fifo for linkedsemi ipi");
 MODULE_LICENSE("GPL");
