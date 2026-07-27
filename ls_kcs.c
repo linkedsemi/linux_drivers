@@ -9,34 +9,63 @@
 #include <linux/mfd/syscon.h>
 #include <linux/atomic.h>
 #include <linux/of_platform.h>
+#include <linux/mailbox_client.h>
 #include "kcs_bmc_device.h"
-#include "ls_espi_lpc_common.h"
 #define DEVICE_NAME	"ls-kcs-bmc"
 
-#define IDR 0x10
-#define ODR 0x14
-#define STR 0x18
+struct peterson_lock {
+    bool flag[2];
+    uint8_t turn;
+} __attribute__((aligned(4)));
 
-struct kcs_regs {
-	spinlock_t lock;
-	uint8_t status;
-	uint8_t data_out;
-	uint8_t data_in;
+typedef struct peterson_lock kcs_lock_t;
+
+struct host_kcs_env {
+    kcs_lock_t lock;
+    uint8_t status;
+    uint8_t data_out;
+    uint8_t data_in;
 };
+
+#define IDR offsetof(struct host_kcs_env,data_in)
+#define ODR offsetof(struct host_kcs_env,data_out)
+#define STR offsetof(struct host_kcs_env,status)
 
 struct ls_kcs_bmc {
 	struct kcs_bmc_device kcs_bmc;
-	struct ls_espi_lpc_struct *parent;
-	struct ls_peri_ioport io_data;
-	struct ls_peri_ioport io_cmd_stt;
-	struct ls_upstream_irq up_irq;
-	struct kcs_regs reg;
+    struct mbox_client mbox_cl;
+    struct mbox_chan *mbox_ch;
+	struct host_kcs_env *reg;
+	spinlock_t spin_lock;
 	u8 event_mask;
 };
+
+enum kcs_hb_msg_type {
+    KCS_IBF_EVENT,
+    KCS_OBF_EVENT,
+};
+
+static inline void amp_lock(struct peterson_lock *lock,uint8_t id)
+{
+	lock->flag[id] = true;
+	lock->turn = !id;
+	while(lock->flag[!id] && lock->turn == !id);
+}
+
+static inline void amp_unlock(struct peterson_lock *lock,uint8_t id)
+{
+	lock->flag[id] = false;
+}
 
 static inline struct ls_kcs_bmc *to_ls_kcs_bmc(struct kcs_bmc_device *kcs_bmc)
 {
 	return container_of(kcs_bmc, struct ls_kcs_bmc, kcs_bmc);
+}
+
+static void kcs_b2h_send_obf(struct ls_kcs_bmc *ls_kcs)
+{
+    enum kcs_hb_msg_type msg = KCS_OBF_EVENT;
+    mbox_send_message(ls_kcs->mbox_ch,&msg);
 }
 
 static u8 ls_kcs_inb(struct kcs_bmc_device *kcs_bmc, u32 reg)
@@ -46,13 +75,15 @@ static u8 ls_kcs_inb(struct kcs_bmc_device *kcs_bmc, u32 reg)
 	u8 ret = 0;
 	if(reg == IDR)
 	{
-		spin_lock_irqsave(&ls_kcs->reg.lock,flags);
-		ls_kcs->reg.status &= ~KCS_BMC_STR_IBF;
-		ret = ls_kcs->reg.data_in;
-		spin_unlock_irqrestore(&ls_kcs->reg.lock,flags);
+		spin_lock_irqsave(&ls_kcs->spin_lock,flags);
+		amp_lock(&ls_kcs->reg->lock,1);
+		ls_kcs->reg->status &= ~KCS_BMC_STR_IBF;
+		ret = ls_kcs->reg->data_in;
+		amp_unlock(&ls_kcs->reg->lock,1);
+		spin_unlock_irqrestore(&ls_kcs->spin_lock,flags);
 	}else if(reg == STR)
 	{
-		ret = ls_kcs->reg.status;
+		ret = ls_kcs->reg->status;
 	}else{
 		dev_err(kcs_bmc->dev, "ls_kcs_inb error\n");
 		while(1);
@@ -67,17 +98,13 @@ static void ls_kcs_outb(struct kcs_bmc_device *kcs_bmc, u32 reg, u8 data)
 	unsigned long flags;
 	if(reg == ODR)
 	{
-		spin_lock_irqsave(&ls_kcs->reg.lock,flags);
-		ls_kcs->reg.status |= KCS_BMC_STR_OBF;
-		ls_kcs->reg.data_out = data;
-		spin_unlock_irqrestore(&ls_kcs->reg.lock,flags);
-		if(ls_kcs->up_irq.type & IRQ_TYPE_EDGE_BOTH)
-		{
-			espi_lpc_raise_edge_irq(ls_kcs->parent,ls_kcs->up_irq.id);
-		}else if(ls_kcs->up_irq.type & IRQ_TYPE_LEVEL_MASK)
-		{
-			espi_lpc_set_level_irq(ls_kcs->parent,ls_kcs->up_irq.id,1);
-		}
+		spin_lock_irqsave(&ls_kcs->spin_lock,flags);
+		amp_lock(&ls_kcs->reg->lock,1);
+		ls_kcs->reg->status |= KCS_BMC_STR_OBF;
+		ls_kcs->reg->data_out = data;
+		amp_unlock(&ls_kcs->reg->lock,1);
+		spin_unlock_irqrestore(&ls_kcs->spin_lock,flags);
+		kcs_b2h_send_obf(ls_kcs);
 	}else
 	{
 		dev_err(kcs_bmc->dev, "ls_kcs_outb error\n");
@@ -92,9 +119,11 @@ static void ls_kcs_updateb(struct kcs_bmc_device *kcs_bmc, u32 reg, u8 mask, u8 
 	unsigned long flags;
 	if(reg == STR)
 	{
-		spin_lock_irqsave(&ls_kcs->reg.lock,flags);
-		ls_kcs->reg.status = (ls_kcs->reg.status & ~mask) | data;
-		spin_unlock_irqrestore(&ls_kcs->reg.lock,flags);
+		spin_lock_irqsave(&ls_kcs->spin_lock,flags);
+		amp_lock(&ls_kcs->reg->lock,1);
+		ls_kcs->reg->status = (ls_kcs->reg->status & ~mask) | data;
+		amp_unlock(&ls_kcs->reg->lock,1);
+		spin_unlock_irqrestore(&ls_kcs->spin_lock,flags);
 	}else{
 		dev_err(kcs_bmc->dev, "ls_kcs_updateb error\n");
 		while(1);
@@ -131,135 +160,48 @@ static int ls_kcs_of_get_channel(struct platform_device *pdev)
 	return channel;
 }
 
-static int ls_kcs_of_get_io_address(struct platform_device *pdev, u32 addrs[2])
+static void ls_kcs_mbox_rx(struct mbox_client *cl, void *mssg)
 {
-	int rc;
-
-	rc = of_property_read_u32(pdev->dev.of_node, "kcs_addr", addrs);
-	if (rc || addrs[0] > 0xffff) {
-		dev_err(&pdev->dev, "no valid 'kcs_addr' configured\n");
-		return -EINVAL;
-	}
-	addrs[1] = addrs[0] + 1;
-	return 2;
+    struct ls_kcs_bmc *ls_kcs = container_of(cl,struct ls_kcs_bmc,mbox_cl);
+	kcs_bmc_handle_event(&ls_kcs->kcs_bmc);
 }
-
-static void data_cmd_stt_iowr(struct ls_kcs_bmc *ls_kcs,u8 size,u8 *data,bool is_data)
-{
-	unsigned long flags;
-	spin_lock_irqsave(&ls_kcs->reg.lock,flags);
-	ls_kcs->reg.data_in = data[0];
-	ls_kcs->reg.status |= KCS_BMC_STR_IBF;
-	if(is_data)
-	{
-		ls_kcs->reg.status &= ~KCS_BMC_STR_CMD_DAT;
-	}else
-	{
-		ls_kcs->reg.status |= KCS_BMC_STR_CMD_DAT;
-	}
-	spin_unlock_irqrestore(&ls_kcs->reg.lock,flags);
-	if(ls_kcs->event_mask&KCS_BMC_EVENT_TYPE_IBF)
-	{
-		kcs_bmc_handle_event(&ls_kcs->kcs_bmc);
-	}
-}
-
-static void data_io_read(struct ls_peri_ioport *ioport,u8 size,void *res)
-{
-	u8 *val=res;
-	struct ls_kcs_bmc *ls_kcs = ioport->ctx;
-	unsigned long flags;
-	spin_lock_irqsave(&ls_kcs->reg.lock,flags);
-	*val = ls_kcs->reg.data_out;
-	ls_kcs->reg.status &= ~KCS_BMC_STR_OBF;
-	spin_unlock_irqrestore(&ls_kcs->reg.lock,flags);
-	if(ls_kcs->up_irq.type & IRQ_TYPE_LEVEL_MASK)
-	{
-		espi_lpc_set_level_irq(ls_kcs->parent,ls_kcs->up_irq.id,0);
-	}
-	if(ls_kcs->event_mask&KCS_BMC_EVENT_TYPE_OBE)
-	{
-		kcs_bmc_handle_event(&ls_kcs->kcs_bmc);
-	}
-}
-
-static void data_io_write(struct ls_peri_ioport *ioport,u8 size,u8 *data)
-{
-	struct ls_kcs_bmc *ls_kcs = ioport->ctx;
-	data_cmd_stt_iowr(ls_kcs,size,data,true);
-}
-
-static void cmd_stt_io_read(struct ls_peri_ioport *ioport,u8 size,void *res)
-{
-	struct ls_kcs_bmc *ls_kcs = ioport->ctx;
-	unsigned long flags;
-	u8 *val = res;
-	spin_lock_irqsave(&ls_kcs->reg.lock,flags);
-	*val = ls_kcs->reg.status;
-	spin_unlock_irqrestore(&ls_kcs->reg.lock,flags);
-}
-
-static void cmd_stt_io_write(struct ls_peri_ioport *ioport,u8 size,u8 *data)
-{
-	struct ls_kcs_bmc *ls_kcs = ioport->ctx;
-	data_cmd_stt_iowr(ls_kcs,size,data,false);
-}
-
 
 static int ls_kcs_probe(struct platform_device *pdev)
 {
-	struct device *dev = &pdev->dev;
 	struct ls_kcs_bmc *priv;
 	struct kcs_bmc_device *kcs_bmc;
-	struct platform_device *parent_pdev;
-	struct ls_espi_lpc_struct *espi_lpc;
-	u32 addrs[2],chan;
-	int nr_addrs;
+	u32 chan;
 	int rc;
 
-	struct device_node *parent = of_get_parent(dev->of_node);
-	if(!parent)
-	{
-		dev_err(dev, "cannot get parent node\n");
-		return -ENODEV;
-	}
-	parent_pdev = of_find_device_by_node(parent);
-	if(!parent_pdev)
-	{
-		dev_err(dev, "cannot get parent device\n");
-		return -ENODEV;
-	}
-	espi_lpc = platform_get_drvdata(parent_pdev);
-	if(!espi_lpc)
-	{
-		dev_err(dev, "espi lpc not inited\n");
-		return -EPROBE_DEFER;
-	}
 
 	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
-	priv->parent = espi_lpc;
+
+    struct resource *res = platform_get_resource(pdev,IORESOURCE_MEM,0);
+    if(!res) {
+        dev_err(&pdev->dev,"Fail to get ls-kcs share memory\n");
+        return -EINVAL;
+    }
+    priv->reg = devm_ioremap_resource(&pdev->dev,res);
+ 	if (IS_ERR(priv->reg)) {
+        dev_err(&pdev->dev,"Fail to remap kcs reg\n");
+ 		return PTR_ERR(priv->reg);
+    }
+
+    priv->mbox_cl.dev = &pdev->dev;
+    priv->mbox_cl.rx_callback = ls_kcs_mbox_rx;
+    priv->mbox_ch = mbox_request_channel(&priv->mbox_cl,0);
+    if(IS_ERR(priv->mbox_ch)) {
+		dev_err(&pdev->dev, "mbox request fail\n");
+        return -ENODEV;
+    }
 
 	chan = ls_kcs_of_get_channel(pdev);
 	if(chan < 0)
 		return chan;
 
-	nr_addrs = ls_kcs_of_get_io_address(pdev,addrs);
-	if(nr_addrs < 0 )
-		return nr_addrs;
-
-	rc = of_property_read_u32_array(pdev->dev.of_node, "kcs_upstream_irq", (u32 *)&priv->up_irq, 2);
-	if(rc)
-	{
-		priv->up_irq.type = IRQ_TYPE_NONE;
-	}
-
-	espi_lpc_add_ioport(espi_lpc,&priv->io_data,data_io_read,data_io_write,addrs[0],priv);
-
-	espi_lpc_add_ioport(espi_lpc,&priv->io_cmd_stt,cmd_stt_io_read,cmd_stt_io_write,addrs[1],priv);
-
-	spin_lock_init(&priv->reg.lock);
+	spin_lock_init(&priv->spin_lock);
 
 	kcs_bmc = &priv->kcs_bmc;
 	kcs_bmc->dev = &pdev->dev;
@@ -270,9 +212,6 @@ static int ls_kcs_probe(struct platform_device *pdev)
 	kcs_bmc->ops = &ls_kcs_ops;
 
 	platform_set_drvdata(pdev, priv);
-
-	// npcm7xx_kcs_irq_mask_update(kcs_bmc, (KCS_BMC_EVENT_TYPE_IBF | KCS_BMC_EVENT_TYPE_OBE), 0);
-	// npcm7xx_kcs_enable_channel(kcs_bmc, true);
 
 	rc = kcs_bmc_add_device(kcs_bmc);
 	if (rc) {
@@ -291,12 +230,7 @@ static void ls_kcs_remove(struct platform_device *pdev)
 {
 	struct ls_kcs_bmc *priv = platform_get_drvdata(pdev);
 	struct kcs_bmc_device *kcs_bmc = &priv->kcs_bmc;
-
 	kcs_bmc_remove_device(kcs_bmc);
-	espi_lpc_remove_ioport(&priv->io_data);
-	espi_lpc_remove_ioport(&priv->io_cmd_stt);
-	// npcm7xx_kcs_enable_channel(kcs_bmc, false);
-	// npcm7xx_kcs_irq_mask_update(kcs_bmc, (KCS_BMC_EVENT_TYPE_IBF | KCS_BMC_EVENT_TYPE_OBE), 0);
 
 }
 
@@ -315,5 +249,5 @@ static struct platform_driver ls_kcs_bmc_driver = {
 	.remove	= ls_kcs_remove,
 };
 module_platform_driver(ls_kcs_bmc_driver);
-
+MODULE_DESCRIPTION("LINKEDSEMI KCS BMC DRIVER");
 MODULE_LICENSE("GPL");
