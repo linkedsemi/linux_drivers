@@ -28,11 +28,15 @@ static int ls_vhub_epn_xfer_complete(struct ls_vhub_ep *epn)
         trb->ctrl &= ~DWC3_TRB_CTRL_HWO;
         req->chain = false;
     }
+
+    bool more_queued = !list_is_singular(&epn->req_list);
     ls_vhub_ep_gadget_giveback(epn, req, 0);
 
-    req = next_request(&epn->req_list);
-    if (req && epn->enabled)
-        ret = ls_vhub_epn_kick_transfer(epn);
+    if (more_queued) {
+        req = next_request(&epn->req_list);
+        if (req && epn->enabled)
+            ret = ls_vhub_epn_kick_transfer(epn);
+    }
 
     return ret;
 }

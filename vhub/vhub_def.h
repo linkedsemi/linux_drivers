@@ -738,12 +738,12 @@ static inline struct ls_vhub_req *next_request(struct list_head *list)
 
 static inline void ls_vhub_lock(struct ls_vhub *vhub, unsigned long *flags)
 {
-    spin_lock_irqsave(&vhub->lock, *flags);
+    spin_lock(&vhub->lock);
 }
 
 static inline void ls_vhub_unlock(struct ls_vhub *vhub, unsigned long *flags)
 {
-    spin_unlock_irqrestore(&vhub->lock, *flags);
+    spin_unlock(&vhub->lock);
 }
 
 /*

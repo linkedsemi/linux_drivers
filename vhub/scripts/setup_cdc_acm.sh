@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 
 # --------------------------
 # 参数化 USB CDC ACM Gadget 脚本
@@ -55,7 +55,8 @@ mkdir -p functions/acm.usb0
 # 5. 创建配置
 mkdir -p configs/c.1/strings/0x409
 echo "Config 1: CDC ACM" > configs/c.1/strings/0x409/configuration
-echo 120 > configs/c.1/MaxPower
+echo 0xc0 > configs/c.1/bmAttributes
+echo 0 > configs/c.1/MaxPower
 
 ln -s functions/acm.usb0 configs/c.1/
 

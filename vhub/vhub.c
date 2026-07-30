@@ -615,7 +615,7 @@ static int ls_vhub_notify_port_change(struct ls_vhub *vhub, u8 port)
     req->request.actual = 0;
     req->request.complete = ls_vhub_ep1_req_complete;
     req->dma_mapped = false;
-    /* queue  */
+    /* queue */
     ls_vhub_epn_queue_req(ep, req);
 
     return 0;
@@ -1095,6 +1095,7 @@ static int ls_vhub_evt_thread(void *data)
     struct ls_vhub *vhub = data;
     const union evt_buf *evt;
     u32 event;
+    unsigned long flags;
 
     while (!kthread_should_stop()) {
          /* wakeup by kfifo is not empty or thread should stop */
@@ -1111,14 +1112,13 @@ static int ls_vhub_evt_thread(void *data)
 
         while (kfifo_get(&vhub->fifo, &event)) {
             evt = (union evt_buf *)&event;
-            vhub_dbg_vhub(vhub, "event = 0x%x\n", event);
-            spin_lock(&vhub->lock);
+            ls_vhub_lock(vhub, &flags);
             if (EVT_IS_DEPEVT(evt)) {
                 dwc3_endpoint_event(vhub, evt);
             } else {
                 dwc3_dev_event(vhub, evt);
             }
-            spin_unlock(&vhub->lock);
+            ls_vhub_unlock(vhub, &flags);
         }
 
         /* unmask interrupt */
