@@ -62,12 +62,24 @@
 #define DWC3_GHWPARAMS6             0xc158
 #define DWC3_GHWPARAMS7             0xc15c
 #define DWC3_GDBGFIFOSPACE          0xc160 // FIFO space debug: write SEL then read SPACE_AVAILABLE
+#define DWC3_GDBGLTSSM              0xc164 // LTSSM debug
+#define DWC3_GDBGBMU                0xc16c // Bus Monitor Unit debug
+#define DWC3_GPRTBIMAP_HS0          0xc180 // Per-port HS mapping for ports 0-3
+#define DWC3_GPRTBIMAP_HS1          0xc184 // Per-port HS mapping for ports 4-7
+#define DWC3_GPRTBIMAP_FS0          0xc188 // Per-port FS/LS mapping for ports 0-3
+#define DWC3_GPRTBIMAP_FS1          0xc18c // Per-port FS/LS mapping for ports 4-7
+#define DWC3_GUCTL2                 0xc19c // Global User Control 2
+#define DWC3_VER_NUMBER             0xc1a0 // Version number
+#define DWC3_VER_TYPE               0xc1a4 // Version type
 #define DWC3_GTXFIFOSIZ(n)           (0xc300 + ((n) * 0x04)) // TX FIFO RAM start addr + depth
 #define DWC3_GTXFIFOSIZ_DEPTH(n)     ((n) & 0xffff)
 #define DWC3_GTXFIFOSIZ_TXFSTADDR(n) ((n) & 0xffff0000)
 #define DWC3_GRXFIFOSIZ(n)           (0xc380 + ((n) * 0x04)) // RX FIFO RAM start addr + depth
 #define DWC3_GHWPARAMS8             0xc600
+#define DWC3_GUCTL3                 0xc60c
 #define DWC3_GFLADJ                 0xc630 // Frame Length Adj, REFCLK_* fields LPM/Hibernation only
+
+
 
 /* HWPARAMS0 field decode */
 #define DWC3_HWPARAMS0_MDWIDTH(n)   (((n) >> 8) & 0xff)
@@ -79,6 +91,8 @@
 #define DWC3_HWPARAMS7_RAM1_DEPTH(n)   ((n) & 0xffff)
 
 #define DWC3_GUSB2PHYCFG(n)         (0xc200 + ((n) * 0x04))
+#define DWC3_GUSB2I2CCTL(n)         (0xc240 + ((n) * 0x04))
+#define DWC3_GUSB2PHYACC(n)         (0xc280 + ((n) * 0x04))
 #define DWC3_GUSB2PHYACC_ULPI(n)   (0xc280 + ((n) * 0x04))
 
 /* GUSB2PHYACC_ULPI bits */
@@ -159,6 +173,10 @@
 
 /* GUCTL fields */
 #define DWC3_GUCTL_REFCLKPER(n)     (((n) & 0x3ff) << 22) /* [31:22] */
+
+/* GUCTL2 fields */
+#define DWC3_GUCTL2_RST_ACTBITLATER  BIT(14)
+#define DWC3_GUCTL2_LC_TIMER         BIT(19)
 
 /* GCTL fields (partial, add as needed) */
 #define DWC3_GCTL_PWRDNSCALE(n)     ((n) << 19)
@@ -676,6 +694,8 @@ struct ls_vhub {
     dma_addr_t bounce_dma;
 
     struct clk *clk;
+    struct dentry *debugfs_root;
+    struct debugfs_regset32 *regset;
 };
 
 /*
