@@ -237,7 +237,7 @@ static int ls_vhub_ep_set_stall(struct ls_vhub_ep *ep)
     return dwc3_dep_command(ep->vhub, ep->number, &cmd, &param);
 }
 
-static int ls_vhub_ep_clear_stall(struct ls_vhub_ep *ep)
+int ls_vhub_ep_clear_stall(struct ls_vhub_ep *ep)
 {
     u32 cmd = DWC3_DEPCMD_CLEARSTALL | DWC3_DEPCMD_CMDACT;
     struct dep_command_param param = {0};
@@ -321,7 +321,7 @@ int ls_vhub_ep_start_transfer(struct ls_vhub_ep *ep, u8 phy_ep_idx, dma_addr_t t
     ret = dwc3_dep_command(ep->vhub, phy_ep_idx, &cmd, &param);
     if (ret == 0) {
         ep->res_idx = DWC3_DEPCMD_GET_RSC_IDX(cmd);
-        ep->transfer_started = 1;
+        ep->active = 1;
     }
 
     return ret;
@@ -365,23 +365,17 @@ static void ls_vhub_reset_ep0_pair(struct ls_vhub_ctrl_ep *ep0)
     ep0->expect_in = false;
 }
 
-static void ls_vhub_clear_ep_map(struct ls_vhub_ep *ep)
-{
-    ep->map->value = 0;
-}
-
-static void ls_vhub_restart_common_ep0(struct ls_vhub *vhub)
+static void ls_vhub_reset_common_ep0(struct ls_vhub *vhub)
 {
     struct ls_vhub_ep *out = vhub->common_ep0.out;
-    struct ls_vhub_ep *in = vhub->common_ep0.in;
 
-    ls_vhub_reset_ep0_pair(&vhub->common_ep0);
-    ls_vhub_ep_enable(out);
-    ls_vhub_ep_enable(in);
-
-    ls_vhub_ep_prepare_trb(&out->trb->trb[0], out->trb_dma, 8,
-                         DWC3_TRBCTL_CONTROL_SETUP, false);
-    ls_vhub_ep_start_transfer(out, out->number, out->trb_dma, 0);
+    if (vhub->common_ep0.state != EP0_SETUP_PHASE) {
+        ls_vhub_reset_ep0_pair(&vhub->common_ep0);
+        /* restart common ep0 */
+        ls_vhub_ep0_stall_and_restart(out);
+        /* remove internal requests */
+        list_del_init(&vhub->common_ep0.req.node);
+    }
 }
 
 static void ls_vhub_reset_addressed_eps(struct ls_vhub *vhub)
@@ -390,14 +384,18 @@ static void ls_vhub_reset_addressed_eps(struct ls_vhub *vhub)
         ls_vhub_reset_ep0_pair(&vhub->ep0);
         ls_vhub_ep_disable(vhub->ep0.out);
         ls_vhub_ep_disable(vhub->ep0.in);
-        ls_vhub_clear_ep_map(vhub->ep0.out);
-        ls_vhub_clear_ep_map(vhub->ep0.in);
+        ls_vhub_ep_unmap(vhub->ep0.out);
+        ls_vhub_ep_unmap(vhub->ep0.in);
+        /* remove internal requests */
+        list_del_init(&vhub->ep0.req.node);
     }
 
     if (vhub->epn.ep) {
         ls_vhub_ep_stop_transfer(vhub->epn.ep);
         ls_vhub_ep_disable(vhub->epn.ep);
-        ls_vhub_clear_ep_map(vhub->epn.ep);
+        ls_vhub_ep_unmap(vhub->epn.ep);
+        /* remove internal requests */
+        list_del_init(&vhub->epn.req.node);
     }
 }
 
@@ -468,9 +466,12 @@ static void dwc3_dev_event_reset(struct ls_vhub *vhub)
     vhub->addr0_dev = NULL;
     vhub->suspended = false;
 
+    /* reset ports */
     ls_vhub_bus_reset_ports(vhub);
+    /* disable vhub endpoints */
     ls_vhub_reset_addressed_eps(vhub);
-    ls_vhub_restart_common_ep0(vhub);
+    /* reset common ep0 */
+    ls_vhub_reset_common_ep0(vhub);
 }
 
 static void dwc3_dev_event_connect_done(struct ls_vhub *vhub)
@@ -527,7 +528,7 @@ static void dwc3_dev_event_disconnect(struct ls_vhub *vhub)
 
     ls_vhub_disconnect_ports(vhub);
     ls_vhub_reset_addressed_eps(vhub);
-    ls_vhub_restart_common_ep0(vhub);
+    ls_vhub_reset_common_ep0(vhub);
 
     vhub_dbg_vhub(vhub, "device event: DISCONNECT\n");
 }
@@ -583,43 +584,8 @@ static void ls_vhub_ep0_req_complete(struct usb_ep *ep, struct usb_request *req)
 
 static void ls_vhub_ep1_req_complete(struct usb_ep *ep, struct usb_request *req)
 {
-    struct ls_vhub_ep *lep = container_of(ep, struct ls_vhub_ep, endpoint);
-
-    vhub_dbg_ep(lep, "ep1 req complete: actual = %d\n", req->actual);
-}
-
-static int ls_vhub_notify_port_change(struct ls_vhub *vhub, u8 port)
-{
-    /* notify usb host */
-    struct ls_vhub_ep *ep = vhub->epn.ep;
-    struct ls_vhub_req *req = &vhub->epn.req;
-
-    /* ep1 not ready yet — port changes queued before endpoint init are harmless to drop */
-    if (!ep || !vhub->epn.buf)
-        return 0;
-
-    if (!list_empty(&req->node)) {
-        /* TODO: log error */
-        vhub_dbg_vhub(vhub, "notify port change don't complete: port = %d\n", port);
-        return 0;
-    }
-
-    // bit map, bit0 is reserved, bit1 for port1, bit2 for port2, ...
-    u8 value = 1 << (port + 1);
-    memcpy(vhub->epn.buf, &value, 1);
-
-    vhub_dbg_vhub(vhub, "notify port change: port = %d, value = 0x%x\n", port, value);
-
-    req->request.buf = vhub->epn.buf;
-    req->request.length = 1;
-    req->request.dma = vhub->epn.buf_dma;
-    req->request.actual = 0;
-    req->request.complete = ls_vhub_ep1_req_complete;
-    req->dma_mapped = false;
-    /* queue */
-    ls_vhub_epn_queue_req(ep, req);
-
-    return 0;
+    struct ls_vhub_ep *ep1 = container_of(ep, struct ls_vhub_ep, endpoint);
+    vhub_dbg_ep(ep1, "ep1 req complete: status = %d, actual = %d\n", req->status, req->actual);
 }
 
 static int ls_vhub_ep0_replay(struct ls_vhub *vhub, void *data, size_t len)
@@ -765,9 +731,11 @@ static int ls_vhub_set_config(struct ls_vhub *vhub, u16 config)
         return -EINVAL;
 
     if (!config) {
+        /* stop epn transfer */
         ls_vhub_ep_stop_transfer(vhub->epn.ep);
         ls_vhub_ep_disable(vhub->epn.ep);
-        ls_vhub_clear_ep_map(vhub->epn.ep);
+        ls_vhub_ep_unmap(vhub->epn.ep);
+        list_del_init(&vhub->epn.req.node);
         return 0;
     }
 
@@ -857,6 +825,42 @@ enum ls_vhub_port_action {
     LS_VHUB_PORT_DETACH,
 };
 
+static void ls_vhub_notify_update(struct ls_vhub *vhub)
+{
+    struct ls_vhub_ep *ep = vhub->epn.ep;
+    struct ls_vhub_req *req = &vhub->epn.req;
+    u8 bitmap = 0;
+
+    if (!ep || !vhub->epn.buf || !ep->enabled)
+        return;
+
+    if (!list_empty(&req->node)) {
+        vhub_error_vhub(vhub, "ep1 req is busy, skip notify\n");
+        return;
+    }
+
+    for (int i = 0; i < vhub->ports_num; i++) {
+        if (vhub->ports[i].portsc.change)
+            bitmap |= 1 << (i + 1);
+    }
+
+    if (!bitmap)
+        return;
+
+    vhub_dbg_vhub(vhub, "notify port change: bitmap = 0x%x\n", bitmap);
+
+    vhub->epn.buf[0] = bitmap;
+    req->request.buf = vhub->epn.buf;
+    req->request.length = 1;
+    req->request.dma = vhub->epn.buf_dma;
+    req->request.actual = 0;
+    req->request.complete = ls_vhub_ep1_req_complete;
+    req->dma_mapped = false;
+    req->internel = true;
+    /* queue */
+    ls_vhub_epn_queue_req(ep, req);
+}
+
 static void ls_vhub_port_set(struct ls_vhub *vhub, u8 port_idx,
                              enum ls_vhub_port_action action)
 {
@@ -897,7 +901,8 @@ static void ls_vhub_port_set(struct ls_vhub *vhub, u8 port_idx,
         change = true;
         break;
     case LS_VHUB_PORT_DETACH:
-        clr = USB_PORT_STAT_CONNECTION | USB_PORT_STAT_ENABLE;
+        clr = USB_PORT_STAT_CONNECTION | USB_PORT_STAT_ENABLE |
+              USB_PORT_STAT_SUSPEND | USB_PORT_STAT_HIGH_SPEED;
         change = true;
         break;
     }
@@ -921,7 +926,7 @@ static void ls_vhub_port_set(struct ls_vhub *vhub, u8 port_idx,
 
     if (chg) {
         /* notify host */
-        ls_vhub_notify_port_change(vhub, port_idx);
+        ls_vhub_notify_update(vhub);
     }
 }
 
@@ -933,9 +938,17 @@ static int ls_vhub_hub_status(struct ls_vhub *vhub)
 
 static int ls_vhub_port_reset(struct ls_vhub *vhub, u8 port)
 {
+    struct ls_pcie_vhub_port *p = &vhub->ports[port - 1];
+
+    /* soft-disconnected ports must not grab addr0 or revive the UDC */
+    if (!(p->portsc.status & USB_PORT_STAT_CONNECTION)) {
+        vhub_dbg_vhub(vhub, "reset port[%d] ignored (not connected)\n", port);
+        return 0;
+    }
+
     dev_dbg(&vhub->pdev->dev, "reset port[%d]\n", port);
     ls_vhub_port_set(vhub, port-1, LS_VHUB_PORT_RESET_BEGIN);
-    vhub->addr0_dev = &vhub->ports[port-1].dev;
+    vhub->addr0_dev = &p->dev;
     ls_vhub_dev_reset(vhub, port-1);
     ls_vhub_port_set(vhub, port-1, LS_VHUB_PORT_RESET_DONE_HS);
 
@@ -1049,9 +1062,7 @@ int ls_vhub_attach(struct ls_vhub *vhub, int port_idx)
 
 int ls_vhub_detach(struct ls_vhub *vhub, int port_idx)
 {
-    if (vhub->addr0_dev == &vhub->ports[port_idx].dev)
-        vhub->addr0_dev = NULL;
-
+    /* update port state */
     ls_vhub_port_set(vhub, port_idx, LS_VHUB_PORT_DETACH);
     return 0;
 }
@@ -1083,10 +1094,8 @@ static void dwc3_endpoint_event(struct ls_vhub *vhub, const union evt_buf *evt)
     struct ls_vhub_ep *ep = &vhub->ep_pool.eps[ep_num];
 
     if (ep->ctrl) {
-        /* control endpoint, only PEP0-3, route by address */
         ls_vhub_ep0_handle(vhub, evt);
     } else {
-        /* non-control endpoint, find by phy ep num */
         ls_vhub_epn_handle(vhub, evt);
     }
 }
@@ -1125,7 +1134,6 @@ static int ls_vhub_evt_thread(void *data)
         /* unmask interrupt */
         size_t size = vhub_readl(vhub->regs, DWC3_GEVNTSIZ(0));
         size &= ~DWC3_GEVNTSIZ_INTMASK;
-
         vhub_writel(vhub->regs, DWC3_GEVNTSIZ(0), size);
     }
     return 0;
@@ -1147,6 +1155,7 @@ static irqreturn_t ls_vhub_irq(int irq, void *arg)
     vhub_writel(vhub->regs, DWC3_GEVNTSIZ(0), size);
 
     u32 processed = 0;
+
     while (processed < count) {
         u32 evt = ((u32 *)evt_buf->buf)[evt_buf->dequeue];
         kfifo_put(&vhub->fifo, evt);
@@ -1177,6 +1186,7 @@ static void ls_vhub_common_ep0_init(struct ls_vhub *vhub)
     vhub->common_ep0.req.dma_mapped = false;
     vhub->common_ep0.req.internel = true;
     vhub->common_ep0.state = EP0_SETUP_PHASE;
+    INIT_LIST_HEAD(&vhub->common_ep0.req.node);
 
     /* init default ep0 */
     ls_vhub_ep0_init(vhub, NULL, common_ep0);
@@ -1184,9 +1194,8 @@ static void ls_vhub_common_ep0_init(struct ls_vhub *vhub)
     /* enable default ep0 */
     ls_vhub_ep_enable(common_ep0);
     ls_vhub_ep_enable(common_ep1);
-    /* init new device control endpoint */
-    /* start ep0, prepare receive setup packet */
 
+    /* start ep0, prepare receive setup packet */
     common_ep0->trb = dma_alloc_coherent(&vhub->pdev->dev, sizeof(struct ls_vhub_ep_trb), &common_ep0->trb_dma, GFP_KERNEL);
     common_ep1->trb = dma_alloc_coherent(&vhub->pdev->dev, sizeof(struct ls_vhub_ep_trb), &common_ep1->trb_dma, GFP_KERNEL);
 
@@ -1195,7 +1204,6 @@ static void ls_vhub_common_ep0_init(struct ls_vhub *vhub)
     /* alloc data dma buffer */
     vhub->common_ep0.data_len = 512;
     vhub->common_ep0.data = dma_alloc_coherent(&vhub->pdev->dev, vhub->common_ep0.data_len, &vhub->common_ep0.data_dma, GFP_KERNEL);
-
     /* bounce buffer */
     vhub->bounce = dma_alloc_coherent(&vhub->pdev->dev, 512, &vhub->bounce_dma, GFP_KERNEL);
 }
@@ -1210,6 +1218,7 @@ static void ls_vhub_self_ep0_init(struct ls_vhub *vhub)
     vhub->ep0.req.dma_mapped = false;
     vhub->ep0.req.internel = true;
     vhub->ep0.state = EP0_SETUP_PHASE;
+    INIT_LIST_HEAD(&vhub->ep0.req.node);
 
     /* vhub ep0 init */
     ls_vhub_ep0_init(vhub, NULL, vhub->ep0.out);
@@ -1247,7 +1256,7 @@ static int ls_vhub_endpoint1_init(struct ls_vhub *vhub)
         return -ENOMEM;
     }
 
-    buf = dma_alloc_coherent(&vhub->pdev->dev, 4096, &buf_dma, GFP_KERNEL);
+    buf = dma_alloc_coherent(&vhub->pdev->dev, 512, &buf_dma, GFP_KERNEL);
     if (!buf) {
         dma_free_coherent(&vhub->pdev->dev, sizeof(struct ls_vhub_ep_trb),
                           ep->trb, ep->trb_dma);
@@ -1260,7 +1269,7 @@ static int ls_vhub_endpoint1_init(struct ls_vhub *vhub)
     vhub->epn.ep = ep;
     vhub->epn.buf = buf;
     vhub->epn.buf_dma = buf_dma;
-    vhub->epn.buf_len = 4096;
+    vhub->epn.buf_len = 512;
     vhub->epn.req.internel = true;
     vhub->epn.req.dir = true;
     INIT_LIST_HEAD(&vhub->epn.req.node);
@@ -1271,11 +1280,21 @@ static int ls_vhub_endpoint1_init(struct ls_vhub *vhub)
 void ls_vhub_ep_map(struct ls_vhub_ep *ep)
 {
     union ls_vhub_ep_map ep_map = {0};
+
+    if (!ep->map)
+        return;
+
     ep_map.dev_addr = ep->dev ? ep->dev->address : ep->vhub->address;
     ep_map.ep_num = usb_endpoint_num(ep->endpoint.desc);
     vhub_dbg_ep(ep, "ep map: dev_addr = %d, ep_num = %d\n", ep_map.dev_addr, ep_map.ep_num);
-    /* write map reg */
     ep->map->value = ep_map.value;
+}
+
+void ls_vhub_ep_unmap(struct ls_vhub_ep *ep)
+{
+    if (!ep->map)
+        return;
+    ep->map->value = 0;
 }
 
 int ls_vhub_ep_enable(struct ls_vhub_ep *ep)
@@ -1295,9 +1314,6 @@ int ls_vhub_ep_disable(struct ls_vhub_ep *ep)
     if (!ep->enabled)
         return 0;
 
-    if (ep->stall)
-        ls_vhub_ep_clear_stall(ep);
-
     u32 reg = vhub_readl(vhub->regs, DWC3_DALEPENA);
     reg &= ~DWC3_DALEPENA_EP(ep->number);
     vhub_writel(vhub->regs, DWC3_DALEPENA, reg);
@@ -1312,7 +1328,7 @@ int ls_vhub_ep_stop_transfer(struct ls_vhub_ep *ep)
     u32 cmd;
     struct dep_command_param param = {0};
 
-    if (!ep || !ep->transfer_started) {
+    if (!ep || !ep->active) {
         return 0;
     }
 
@@ -1323,7 +1339,7 @@ int ls_vhub_ep_stop_transfer(struct ls_vhub_ep *ep)
     if (ret)
         dev_err(&ep->vhub->pdev->dev, "end transfer failed on ep %d: %d\n", ep->number, ret);
 
-    ep->transfer_started = 0;
+    ep->active = 0;
     ep->res_idx = 0;
 
     if (ep->trb) {
@@ -1614,7 +1630,6 @@ static int ls_vhub_port_deinit(struct ls_vhub *vhub, u8 port_num)
 
 static int ls_vhub_endpoint0_init(struct ls_vhub *vhub)
 {
-    // ep0 setup
     ls_vhub_common_ep0_init(vhub);
     ls_vhub_self_ep0_init(vhub);
 
@@ -1639,7 +1654,6 @@ static int ls_vhub_probe(struct platform_device *pdev)
         return -ENODEV;
     }
 
-    /* res 指向了一个位置，不能随便修改，这里做深拷贝 */
     dwc_res = *res;
     dwc_res.start += DWC3_GLOBALS_REGS_START;
     vhub->regs = devm_ioremap_resource(&pdev->dev, &dwc_res);
@@ -1733,7 +1747,7 @@ static struct platform_driver ls_vhub_driver = {
         .of_match_table = of_match_ptr(ls_vhub_match_table),
     },
     .probe = ls_vhub_probe,
-    .remove_new = ls_vhub_remove,
+    .remove = ls_vhub_remove,
 };
 
 static int __init ls_vhub_init(void)

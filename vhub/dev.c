@@ -6,9 +6,7 @@
 #include <linux/usb/composite.h>
 #include "vhub.h"
 
-#define gadget_to_vdev(g)   (dev_get_platdata(&g->dev))
-
-static struct ls_vhub_ep *_wIndex_to_dep(struct ls_vhub_dev *dev, __le16 wIndex_le);
+#define gadget_to_vdev(g)           (dev_get_platdata(&g->dev))
 
 static void ep0_internal_complete(struct usb_ep *ep, struct usb_request *req)
 {
@@ -89,11 +87,21 @@ static int ep0_set_address(struct ls_vhub_dev *dev, struct usb_ctrlrequest *ctrl
     /* ep0 start transfer, prepare receive setup buffer */
     ls_vhub_ep_prepare_trb(dev->ep0.out->trb->trb, dev->ep0.out->trb_dma, 8, DWC3_TRBCTL_CONTROL_SETUP, false);
     ls_vhub_ep_start_transfer(dev->ep0.out, dev->ep0.out->number, dev->ep0.out->trb_dma, 0);
-    if (dev->vhub->addr0_dev == dev)
-        dev->vhub->addr0_dev = NULL;
 
     usb_gadget_set_state(dev->gadget, USB_STATE_ADDRESS);
     return 0;
+}
+
+static struct ls_vhub_ep *_wIndex_to_dep(struct ls_vhub_dev *dev, __le16 wIndex_le)
+{
+    struct ls_vhub_ep *ep, *tmp;
+    u8 address = le16_to_cpu(wIndex_le);
+
+    list_for_each_entry_safe(ep, tmp, &dev->ep_list, dev_node) {
+        if (ep->endpoint.address == address)
+            return ep;
+    }
+    return NULL;
 }
 
 static int ep0_get_status(struct ls_vhub_dev *dev, struct usb_ctrlrequest *ctrl)
@@ -193,18 +201,6 @@ static int dwc3_ep0_handle_intf(struct ls_vhub_dev *dev, struct usb_ctrlrequest 
     return -EINVAL;
 }
 
-static struct ls_vhub_ep *_wIndex_to_dep(struct ls_vhub_dev *dev, __le16 wIndex_le)
-{
-    struct ls_vhub_ep *ep, *tmp;
-    u8 address = le16_to_cpu(wIndex_le);
-
-    list_for_each_entry_safe(ep, tmp, &dev->ep_list, dev_node) {
-        if (ep->endpoint.address == address)
-            return ep;
-    }
-    return NULL;
-}
-
 static int ls_vhub_ep_remove_req(struct ls_vhub_ep *ep, int status)
 {
     while (!list_empty(&ep->req_list)) {
@@ -217,12 +213,13 @@ static int ls_vhub_ep_remove_req(struct ls_vhub_ep *ep, int status)
 static void ls_vhub_ep_shutdown(struct ls_vhub_ep *ep)
 {
     ls_vhub_ep_stop_transfer(ep);
+    if (ep->stall && !ep->ctrl)
+        ls_vhub_ep_clear_stall(ep);
+    ls_vhub_ep_disable(ep);
     ep->stall = 0;
     ep->wedge = 0;
     ep->delay_start = 0;
-    ls_vhub_ep_disable(ep);
-    if (ep->map)
-        ep->map->value = 0;
+    ls_vhub_ep_unmap(ep);
     ls_vhub_ep_remove_req(ep, -ESHUTDOWN);
 }
 
@@ -231,11 +228,8 @@ static void ls_vhub_dev_reset_ep0(struct ls_vhub_dev *dev)
     dev->address = 0;
     dev->delayed_status = 0;
     dev->ep0.state = EP0_SETUP_PHASE;
-
     ls_vhub_ep_shutdown(dev->ep0.out);
     ls_vhub_ep_shutdown(dev->ep0.in);
-
-    usb_gadget_set_state(dev->gadget, USB_STATE_DEFAULT);
 }
 
 static void ls_vhub_dev_notify_reset(struct ls_vhub_dev *dev)
@@ -250,11 +244,24 @@ static void ls_vhub_dev_notify_reset(struct ls_vhub_dev *dev)
     spin_lock(&vhub->lock);
 }
 
+static bool ls_vhub_dev_port_connected(struct ls_vhub_dev *dev)
+{
+    struct ls_pcie_vhub_port *port = &dev->vhub->ports[dev->port_index];
+
+    return !!(port->portsc.status & USB_PORT_STAT_CONNECTION);
+}
+
 static void ls_vhub_dev_handle_reset(struct ls_vhub_dev *dev, bool keep_enabled)
 {
     ls_vhub_dev_notify_reset(dev);
     ls_vhub_dev_reset_ep0(dev);
-    dev->enabled = keep_enabled ? (dev->driver != NULL) : 0;
+
+    if (!ls_vhub_dev_port_connected(dev))
+        dev->enabled = 0;
+    else
+        dev->enabled = keep_enabled ? (dev->driver != NULL) : 0;
+
+    usb_gadget_set_state(dev->gadget, USB_STATE_DEFAULT);
 }
 
 static void ls_vhub_dev_ep0_dma_free(struct ls_vhub_dev *dev)
@@ -385,6 +392,11 @@ static int ep0_std_req(struct ls_vhub_dev *dev, struct usb_ctrlrequest *ctrl)
 int ls_vhub_dev_setup(struct ls_vhub_dev *dev, struct usb_ctrlrequest *ctrl)
 {
     int ret;
+
+    /* not live yet / soft-disconnected / bus-reset: stall host */
+    if (!dev->enabled)
+        return -ENODEV;
+
     vhub_dbg_dev(dev, "%s: port = %d, bRequestType %02x, bRequest %02x, wValue %04x, wIndex %04x, wLength %04x\n",
                  __func__, dev->port_index, ctrl->bRequestType, ctrl->bRequest,
                  le16_to_cpu(ctrl->wValue), le16_to_cpu(ctrl->wIndex),
@@ -396,7 +408,6 @@ int ls_vhub_dev_setup(struct ls_vhub_dev *dev, struct usb_ctrlrequest *ctrl)
         ret = ep0_delegate_req(dev, ctrl);
 
     if (ret == USB_GADGET_DELAYED_STATUS) {
-        /* 当前设备还不想完成本次控制传输，选择延迟处理 status 阶段 */
         vhub_dbg_dev(dev, "ep0 setup USB_GADGET_DELAYED_STATUS\n");
         dev->delayed_status = 1;
     }
@@ -413,33 +424,13 @@ static void ls_vhub_dev_release(struct device *dev)
     kfree(dev);
 }
 
-static int udc_pullup(struct usb_gadget *gadget, int is_on)
+static int ls_vhub_epn_shutdown(struct ls_vhub_dev *dev)
 {
-    struct ls_vhub_dev *dev = gadget_to_vdev(gadget);
-    struct ls_vhub *vhub = dev->vhub;
-    unsigned long flags;
-
-    ls_vhub_lock(vhub, &flags);
-    if (is_on) {
-        ls_vhub_attach(vhub, dev->port_index);
-    } else {
-        ls_vhub_detach(vhub, dev->port_index);
+    struct ls_vhub_ep *ep, *tmp;
+    list_for_each_entry_safe(ep, tmp, &dev->ep_list, dev_node) {
+        if (!ep->ctrl)
+            ls_vhub_ep_shutdown(ep);
     }
-    ls_vhub_unlock(vhub, &flags);
-
-    return 0;
-}
-
-static int udc_start(struct usb_gadget *gadget, struct usb_gadget_driver *driver)
-{
-    struct ls_vhub_dev *dev = gadget_to_vdev(gadget);
-    struct ls_vhub *vhub = dev->vhub;
-    unsigned long flags;
-
-    ls_vhub_lock(vhub, &flags);
-    dev->driver = driver;
-    dev->gadget->is_selfpowered = 1;
-    ls_vhub_unlock(vhub, &flags);
 
     return 0;
 }
@@ -471,6 +462,50 @@ static void ls_vhub_dev_cleanup_epn(struct ls_vhub_dev *dev)
     ls_vhub_unlock(dev->vhub, &flags);
 }
 
+static int udc_pullup(struct usb_gadget *gadget, int is_on)
+{
+    struct ls_vhub_dev *dev = gadget_to_vdev(gadget);
+    struct ls_vhub *vhub = dev->vhub;
+    unsigned long flags;
+
+    if (is_on) {
+        ls_vhub_lock(vhub, &flags);
+        ls_vhub_attach(vhub, dev->port_index);
+        ls_vhub_unlock(vhub, &flags);
+        return 0;
+    }
+
+    ls_vhub_lock(vhub, &flags);
+    /* disable device */
+    dev->enabled = 0;
+    dev->delayed_status = 0;
+    /* detach host */
+    ls_vhub_detach(vhub, dev->port_index);
+    /* epn shutdown */
+    ls_vhub_epn_shutdown(dev);
+    /* ep0 reset */
+    ls_vhub_dev_reset_ep0(dev);
+    /* reset dev ep0 */
+    usb_gadget_set_state(dev->gadget, USB_STATE_NOTATTACHED);
+    ls_vhub_unlock(vhub, &flags);
+
+    return 0;
+}
+
+static int udc_start(struct usb_gadget *gadget, struct usb_gadget_driver *driver)
+{
+    struct ls_vhub_dev *dev = gadget_to_vdev(gadget);
+    struct ls_vhub *vhub = dev->vhub;
+    unsigned long flags;
+
+    ls_vhub_lock(vhub, &flags);
+    dev->driver = driver;
+    dev->gadget->is_selfpowered = 1;
+    ls_vhub_unlock(vhub, &flags);
+
+    return 0;
+}
+
 static int udc_stop(struct usb_gadget *gadget)
 {
     struct ls_vhub_dev *dev = gadget_to_vdev(gadget);
@@ -481,9 +516,8 @@ static int udc_stop(struct usb_gadget *gadget)
     dev->enabled = 0;
     dev->delayed_status = 0;
     dev->driver = NULL;
-    ls_vhub_dev_reset_ep0(dev);
     ls_vhub_unlock(vhub, &flags);
-
+    /* free epn trb dma buffer */
     ls_vhub_dev_cleanup_epn(dev);
 
     return 0;
@@ -567,10 +601,6 @@ void ls_vhub_dev_disconnect(struct ls_vhub_dev *dev)
         dev->driver->disconnect(dev->gadget);
         spin_lock(&vhub->lock);
     }
-
-    ls_vhub_dev_reset_ep0(dev);
-    dev->enabled = 0;
-    usb_gadget_set_state(dev->gadget, USB_STATE_NOTATTACHED);
 }
 
 void ls_vhub_dev_suspend(struct ls_vhub_dev *dev)
@@ -641,6 +671,7 @@ int ls_vhub_dev_init(struct ls_vhub *vhub, u8 port_idx)
     dev->ep0.state = EP0_SETUP_PHASE;
     dev->ep0.req.internel = true;
     dev->ep0.req.dma_mapped = false;
+    INIT_LIST_HEAD(&dev->ep0.req.node);
 
     ls_vhub_ep0_init(vhub, dev, dev->ep0.out);
     ls_vhub_ep0_init(vhub, dev, dev->ep0.in);

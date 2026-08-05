@@ -802,7 +802,7 @@ static struct platform_driver ls_pcie_vhub_driver = {
         .of_match_table = of_match_ptr(ls_pcie_vhub_match_table),
     },
     .probe = ls_pcie_vhub_probe,
-    .remove_new = ls_pcie_vhub_remove,
+    .remove = ls_pcie_vhub_remove,
 };
 
 static int __init ls_pcie_vhub_init(void)

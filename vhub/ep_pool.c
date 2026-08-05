@@ -64,5 +64,5 @@ void ls_vhub_ep_free(struct ls_vhub_ep_pool *ep_pool, struct ls_vhub_ep *ep)
 {
     (void)ep_pool;
     ep->used = 0;
-    ep->map->value = 0;
+    ls_vhub_ep_unmap(ep);
 }
