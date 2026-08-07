@@ -588,6 +588,7 @@ struct ls_vhub_dev {
     struct ls_vhub_ctrl_ep *common_ep0;
     struct list_head ep_list;   /* ep0 + matched endpoints from pool */
     struct ls_vhub *vhub;
+    struct dentry *debugfs_dir;
     u8 delayed_status;
     u8 address;
     u8 port_index;

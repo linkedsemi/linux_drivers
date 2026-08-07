@@ -208,7 +208,7 @@ static int dwc3_dep_start_config(struct ls_vhub *vhub, u8 XferRscIdx)
     if (ret)
         return ret;
 
-    for (int i = XferRscIdx; i < DWC3_NUM_EPS(vhub->hwparams.hwparams3); i++) {
+    for (int i = XferRscIdx; i < vhub->ep_pool.ep_num; i++) {
         vhub->ep_pool.eps[i].resource = 0;
     }
 
@@ -1485,23 +1485,33 @@ static int dwc3_core_run(struct ls_vhub *vhub)
 
 static int dwc3_core_stop(struct ls_vhub *vhub)
 {
+    int retries = 1000;
+
     /* controller stop */
     u32 reg = vhub_readl(vhub->regs, DWC3_DCTL);
     reg &= ~DWC3_DCTL_RUN_STOP;
     vhub_writel(vhub->regs, DWC3_DCTL, reg);
+
+    /* wait for controller to halt before tearing down event buffer */
+    do {
+        reg = vhub_readl(vhub->regs, DWC3_DSTS);
+        if (reg & DWC3_DSTS_DEVCTRLHLT)
+            break;
+        udelay(1);
+    } while (--retries);
+
     return 0;
 }
-
-static void __iomem *hw_base;
-#define REG_CTRL   0x00
-#define REG_CFG    0x04
-#define REG_STATUS 0x0c
 
 static int dwc3_phy_setup(struct ls_vhub *vhub)
 {
     /* setup vendor specific phy */
+#define REG_CTRL   0x00
+#define REG_CFG    0x04
+#define REG_STATUS 0x0c
 
-    hw_base = ioremap(0x96000000, 0x100);
+    /* TODO: dts */
+    void __iomem *hw_base = devm_ioremap(&vhub->pdev->dev, 0x96000000, 0x100);
     if (!hw_base)
         return -ENOMEM;
 
@@ -1685,6 +1695,8 @@ static int ls_vhub_probe(struct platform_device *pdev)
     ls_vhub_controller_init(vhub);
     /* vhub endpoint0 init */
     ls_vhub_endpoint0_init(vhub);
+    /* debugfs init */
+    ls_vhub_debugfs_init(vhub);
     /* init vhub port and alloc pair ep0 */
     ls_vhub_port_init(vhub, 5);
     /* vhub endpoint1 init */
@@ -1693,8 +1705,6 @@ static int ls_vhub_probe(struct platform_device *pdev)
     device_create_file(&pdev->dev, &dev_attr_debug_cmd);
     /* controller run */
     dwc3_core_run(vhub);
-    /* debugfs init */
-    // ls_vhub_debugfs_init(vhub);
 
     return ret;
 }
@@ -1705,12 +1715,11 @@ static void ls_vhub_remove(struct platform_device *pdev)
     device_remove_file(&pdev->dev, &dev_attr_debug_cmd);
     vhub_dbg_vhub(vhub, "remove start\n");
 
-    if (hw_base)
-        iounmap(hw_base);
-
     // 1. deinit port device
     ls_vhub_port_deinit(vhub, 5);
-    // 2. stop service thread
+    // 2. remove debugfs root
+    ls_vhub_debugfs_exit(vhub);
+    // 3. stop service thread
     if (vhub->thread)
         kthread_stop(vhub->thread);
     // 3. stop dwc3 controller

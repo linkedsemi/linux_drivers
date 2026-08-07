@@ -472,6 +472,8 @@ int ls_vhub_ep0_init(struct ls_vhub *vhub, struct ls_vhub_dev *dev, struct ls_vh
     ep->ctrl = true;
     ep->dev = dev;
     ep->vhub = vhub;
+    snprintf(ep->name, sizeof(ep->name), "ep%u%s",
+             ep->number >> 1, (ep->number & 1) ? "in" : "out");
 
     if (dev) {
         /* insert dev ep list */

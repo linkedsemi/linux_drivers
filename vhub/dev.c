@@ -4,6 +4,7 @@
 #include <linux/usb/gadget.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb/composite.h>
+#include "debugfs.h"
 #include "vhub.h"
 
 #define gadget_to_vdev(g)           (dev_get_platdata(&g->dev))
@@ -718,6 +719,8 @@ int ls_vhub_dev_init(struct ls_vhub *vhub, u8 port_idx)
     if (ret)
         goto err_gadget;
 
+    ls_vhub_dev_debugfs_init(dev);
+
     return 0;
 
 err_gadget:
@@ -744,6 +747,8 @@ int ls_vhub_dev_deinit(struct ls_vhub *vhub, u8 port_idx)
     ls_vhub_dev_ep0_dma_free(dev);
     ls_vhub_ep_free(&vhub->ep_pool, dev->ep0.out);
     ls_vhub_ep_free(&vhub->ep_pool, dev->ep0.in);
+
+    ls_vhub_dev_debugfs_exit(dev);
 
     return 0;
 }
