@@ -629,9 +629,7 @@ struct ls_vhub {
 
     /* Event processing */
     struct event_buffer evt_buf;
-    struct task_struct *thread;
     DECLARE_KFIFO(fifo, u32, 64);
-    wait_queue_head_t wq;
 
     /*
      * Lock — protects all mutable state below. Held during event processing

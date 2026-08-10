@@ -49,7 +49,7 @@ static inline struct ls_vhub_ctrl_ep *ep0_dev_ctrl(struct ls_vhub_dev *dev)
 static int ls_vhub_ep0_out_start(struct ls_vhub_ep *ep)
 {
     ls_vhub_ep_prepare_trb(&ep->trb->trb[0], ep->trb_dma, 8, DWC3_TRBCTL_CONTROL_SETUP, false);
-    return ls_vhub_ep_start_transfer(ep, ep->number, ep->trb_dma, 0);
+    return ls_vhub_ep_start_transfer(ep, ep->trb_dma, 0);
 }
 
 int ls_vhub_ep0_stall_and_restart(struct ls_vhub_ep *ep)
@@ -77,7 +77,7 @@ static void ls_vhub_ep0_xfer_status(struct ls_vhub *vhub, struct ls_vhub_ep *ep)
     } else {
         ls_vhub_ep_prepare_trb(&ep->trb->trb[0], ep->trb_dma, 0, DWC3_TRBCTL_CONTROL_STATUS2, false);
     }
-    ls_vhub_ep_start_transfer(ep, ep->number, ep->trb_dma, 0);
+    ls_vhub_ep_start_transfer(ep, ep->trb_dma, 0);
 }
 
 static int ls_vhub_ep0_map_req(struct ls_vhub *vhub, struct ls_vhub_req *req)
@@ -135,7 +135,7 @@ static int ls_vhub_ep0_xfer_data(struct ls_vhub *vhub, struct ls_vhub_ep *ep, st
     }
 
     /* start transfer */
-    ret = ls_vhub_ep_start_transfer(ep, ep->number, ep->trb_dma, 0);
+    ret = ls_vhub_ep_start_transfer(ep, ep->trb_dma, 0);
     if (ret) {
         dev_err(vhub_ep_dev(ep), "EP0 start transfer fail, %d!!\n", ret);
     }
@@ -420,7 +420,7 @@ static int ls_vhub_ep_set_wedge(struct usb_ep *ep)
 static const struct usb_ep_ops _ep0_ops = {
     .alloc_request = ls_vhub_ep_alloc_request,
     .free_request = ls_vhub_ep_free_request,
-    .queue = ls_vhub_ep0_queue, // gadget driver call
+    .queue = ls_vhub_ep0_queue,
     .dequeue = ls_vhub_ep_dequeue,
     .set_halt = ls_vhub_ep0_set_halt,
     .set_wedge = ls_vhub_ep_set_wedge,
@@ -430,6 +430,11 @@ int ls_vhub_ep0_handle(struct ls_vhub *vhub, const union evt_buf *evt)
 {
     enum ep_evt evt_type = evt->depevt.ep_evt_type;
     struct ls_vhub_ep *ep = &vhub->ep_pool.eps[evt->depevt.phy_ep_num];
+
+    if (!ep->enabled) {
+        vhub_dbg_ep(ep, "drop ep0 event %d: endpoint disabled\n", evt_type);
+        return 0;
+    }
 
     if (ep->dev && !ep->dev->enabled) {
         vhub_dbg_ep(ep, "drop ep0 event %d: device disabled\n", evt_type);

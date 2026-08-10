@@ -87,7 +87,7 @@ static int ep0_set_address(struct ls_vhub_dev *dev, struct usb_ctrlrequest *ctrl
 
     /* ep0 start transfer, prepare receive setup buffer */
     ls_vhub_ep_prepare_trb(dev->ep0.out->trb->trb, dev->ep0.out->trb_dma, 8, DWC3_TRBCTL_CONTROL_SETUP, false);
-    ls_vhub_ep_start_transfer(dev->ep0.out, dev->ep0.out->number, dev->ep0.out->trb_dma, 0);
+    ls_vhub_ep_start_transfer(dev->ep0.out, dev->ep0.out->trb_dma, 0);
 
     usb_gadget_set_state(dev->gadget, USB_STATE_ADDRESS);
     return 0;
@@ -229,8 +229,11 @@ static void ls_vhub_dev_reset_ep0(struct ls_vhub_dev *dev)
     dev->address = 0;
     dev->delayed_status = 0;
     dev->ep0.state = EP0_SETUP_PHASE;
-    ls_vhub_ep_shutdown(dev->ep0.out);
+    dev->ep0.three_stage_setup = false;
+    dev->ep0.expect_in = false;
+
     ls_vhub_ep_shutdown(dev->ep0.in);
+    ls_vhub_ep_shutdown(dev->ep0.out);
 }
 
 static void ls_vhub_dev_notify_reset(struct ls_vhub_dev *dev)
@@ -476,10 +479,12 @@ static int udc_pullup(struct usb_gadget *gadget, int is_on)
         return 0;
     }
 
+    /* dev disable */
+    WRITE_ONCE(dev->enabled, 0);
+    /* wait irq thread exit */
+    synchronize_irq(vhub->irq);
+
     ls_vhub_lock(vhub, &flags);
-    /* disable device */
-    dev->enabled = 0;
-    dev->delayed_status = 0;
     /* detach host */
     ls_vhub_detach(vhub, dev->port_index);
     /* epn shutdown */

@@ -47,6 +47,11 @@ int ls_vhub_epn_handle(struct ls_vhub *vhub, const union evt_buf *evt)
     u8 ep_num = evt->depevt.phy_ep_num;
     struct ls_vhub_ep *ep = &vhub->ep_pool.eps[ep_num];
 
+    if (!ep->enabled) {
+        vhub_dbg_ep(ep, "drop epn event %d: endpoint disabled\n", evt_type);
+        return 0;
+    }
+
     switch (evt_type) {
     case DEPEVT_XferComplete:
         vhub_dbg_ep(ep, "handle: XferComplete\n");
@@ -189,7 +194,7 @@ int ls_vhub_epn_kick_transfer(struct ls_vhub_ep *epn)
     }
 
     /* start transfer */
-    ret = ls_vhub_ep_start_transfer(epn, epn->number, epn->trb_dma, 0);
+    ret = ls_vhub_ep_start_transfer(epn, epn->trb_dma, 0);
     if (ret) {
         /* stop transfer */
         vhub_dbg_ep(epn, "kick transfer: start failed\n");
