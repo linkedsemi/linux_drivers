@@ -545,7 +545,7 @@ struct ls_vhub_ep {
     bool stall : 1;
     bool wedge : 1;
     bool enabled : 1;
-    bool transfer_started : 1;
+    bool active : 1;
     bool delay_start : 1;
 };
 
@@ -567,9 +567,6 @@ struct ls_vhub_ep_pool {
 struct ls_vhub_ctrl_ep {
     struct ls_vhub_ep *out;
     struct ls_vhub_ep *in;
-    /* Some setup requests are handled internally by the vhub rather than
-     * forwarded to the gadget driver. req is used to construct those requests.
-     */
     struct ls_vhub_req req;
     void *data;
     dma_addr_t data_dma;
@@ -591,6 +588,7 @@ struct ls_vhub_dev {
     struct ls_vhub_ctrl_ep *common_ep0;
     struct list_head ep_list;   /* ep0 + matched endpoints from pool */
     struct ls_vhub *vhub;
+    struct dentry *debugfs_dir;
     u8 delayed_status;
     u8 address;
     u8 port_index;
@@ -631,9 +629,7 @@ struct ls_vhub {
 
     /* Event processing */
     struct event_buffer evt_buf;
-    struct task_struct *thread;
     DECLARE_KFIFO(fifo, u32, 64);
-    wait_queue_head_t wq;
 
     /*
      * Lock — protects all mutable state below. Held during event processing
@@ -725,8 +721,16 @@ extern int ls_vhub_debug;
             dev_dbg(dev, fmt, ##__VA_ARGS__); \
     } while (0)
 
+#define vhub_error(dev, fmt, ...) \
+    do { \
+            dev_err(dev, fmt, ##__VA_ARGS__); \
+    } while (0)
+
 #define vhub_dbg_vhub(vhub, fmt, ...) \
     vhub_dbg(&(vhub)->pdev->dev, "[hub] " fmt, ##__VA_ARGS__)
+
+#define vhub_error_vhub(vhub, fmt, ...) \
+    vhub_error(&(vhub)->pdev->dev, "[hub] " fmt, ##__VA_ARGS__)
 
 #define vhub_dbg_dev(dev, fmt, ...) \
     vhub_dbg((dev)->udev, "[dev] " fmt, ##__VA_ARGS__)
@@ -758,12 +762,12 @@ static inline struct ls_vhub_req *next_request(struct list_head *list)
 
 static inline void ls_vhub_lock(struct ls_vhub *vhub, unsigned long *flags)
 {
-    spin_lock(&vhub->lock);
+    spin_lock_irqsave(&vhub->lock, *flags);
 }
 
 static inline void ls_vhub_unlock(struct ls_vhub *vhub, unsigned long *flags)
 {
-    spin_unlock(&vhub->lock);
+    spin_unlock_irqrestore(&vhub->lock, *flags);
 }
 
 /*
