@@ -244,6 +244,21 @@ static int collect_mbox_channels_info(struct ls_mbox_priv *priv, struct device_n
         }
     }
 
+    size_t need_size = 0;
+    for(int i=0; i<priv->mbox.num_chans; ++i) {
+        need_size += ALIGN(sizeof(struct lf_fifo_env) +
+                           (size_t)priv->ch_info[i].tx.width *
+                           priv->ch_info[i].tx.depth, 4);
+        need_size += ALIGN(sizeof(struct lf_fifo_env) +
+                           (size_t)priv->ch_info[i].rx.width *
+                           priv->ch_info[i].rx.depth, 4);
+    }
+    if(resource_size(res) < need_size) {
+        dev_err(priv->mbox.dev, "mbox shared memory too small: need %zu bytes, have %llu\n",
+                need_size, (unsigned long long)resource_size(res));
+        return -EINVAL;
+    }
+
     void *mem = devm_ioremap_resource(priv->mbox.dev,res);
     if(IS_ERR(mem)) {
         dev_err(priv->mbox.dev, "Fail to remap ls-mbox share memory\n");
