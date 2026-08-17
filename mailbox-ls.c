@@ -12,6 +12,9 @@
 #include <linux/regmap.h>
 #include "lock_free_fifo.h"
 
+/* mboxes cell layout: <&mbox channel tx_width tx_depth rx_width rx_depth> */
+#define LS_MBOX_DT_CELLS	5
+
 struct chan_info {
     struct lf_fifo_env *env;
     u16 width;
@@ -158,7 +161,7 @@ static int count_clients_in_dt(struct device_node *controller_dn)
         struct of_phandle_args args;
         if (of_parse_phandle_with_args(client_dn, "mboxes", "#mbox-cells", 0, &args))
             continue;
-        if(args.np == controller_dn) {
+        if(args.np == controller_dn && args.args_count == LS_MBOX_DT_CELLS) {
             count++;
         }
         of_node_put(args.np);
@@ -184,22 +187,63 @@ static void ls_mbox_fifo_init(struct lf_fifo_env *env, struct chan_info *ch, phy
 static int collect_mbox_channels_info(struct ls_mbox_priv *priv, struct device_node *controller_dn, struct resource *res)
 {
     struct device_node *client_dn;
+    int err = 0;
+
     for_each_node_with_property(client_dn,"mboxes") {
+        struct of_phandle_args args;
+        unsigned int ch_idx;
+
 		if (!of_device_is_available(client_dn))
 			continue;
-        struct of_phandle_args args;
         if(of_parse_phandle_with_args(client_dn,"mboxes","#mbox-cells",0,&args))
             continue;
-        of_node_put(args.np);
-        if(args.np != controller_dn || args.args[0]>=priv->mbox.num_chans)
+        if(args.np != controller_dn) {
+            of_node_put(args.np);
             continue;
-        priv->ch_info[args.args[0]].tx.width = args.args[1];
-        priv->ch_info[args.args[0]].tx.depth = args.args[2];
-        priv->ch_info[args.args[0]].rx.width = args.args[3];
-        priv->ch_info[args.args[0]].rx.depth = args.args[4];
+        }
+        of_node_put(args.np);
+
+        if(args.args_count != LS_MBOX_DT_CELLS) {
+            dev_err(priv->mbox.dev, "client %pOFn: expected %d mboxes cells, got %d\n",
+                    client_dn, LS_MBOX_DT_CELLS, args.args_count);
+            err = -EINVAL;
+            continue;
+        }
+
+        ch_idx = args.args[0];
+        if(ch_idx >= priv->mbox.num_chans) {
+            dev_err(priv->mbox.dev, "client %pOFn: channel %u out of range\n",
+                    client_dn, ch_idx);
+            err = -EINVAL;
+            continue;
+        }
+        if(priv->ch_info[ch_idx].tx.width || priv->ch_info[ch_idx].rx.width) {
+            dev_err(priv->mbox.dev, "client %pOFn: duplicate channel %u\n",
+                    client_dn, ch_idx);
+            err = -EINVAL;
+            continue;
+        }
+
+        priv->ch_info[ch_idx].tx.width = args.args[1];
+        priv->ch_info[ch_idx].tx.depth = args.args[2];
+        priv->ch_info[ch_idx].rx.width = args.args[3];
+        priv->ch_info[ch_idx].rx.depth = args.args[4];
         dev_info(priv->mbox.dev,"channel %d, tx width %d, tx depth %d, rx width %d, rx depth %d\n",
-            args.args[0],args.args[1],args.args[2],args.args[3],args.args[4]);
+            ch_idx,args.args[1],args.args[2],args.args[3],args.args[4]);
     }
+
+    if(err) {
+        return err;
+    }
+
+    for(int i=0; i<priv->mbox.num_chans; ++i) {
+        if(!priv->ch_info[i].tx.width || !priv->ch_info[i].tx.depth ||
+           !priv->ch_info[i].rx.width || !priv->ch_info[i].rx.depth) {
+            dev_err(priv->mbox.dev, "mbox channel %d is not configured\n", i);
+            return -EINVAL;
+        }
+    }
+
     void *mem = devm_ioremap_resource(priv->mbox.dev,res);
     if(IS_ERR(mem)) {
         dev_err(priv->mbox.dev, "Fail to remap ls-mbox share memory\n");
@@ -219,6 +263,10 @@ static int collect_mbox_channels_info(struct ls_mbox_priv *priv, struct device_n
 
 static struct mbox_chan *ls_mbox_xlate(struct mbox_controller *mbox,const struct of_phandle_args *sp)
 {
+    if(!sp || sp->args_count != LS_MBOX_DT_CELLS ||
+       sp->args[0] >= mbox->num_chans) {
+        return ERR_PTR(-EINVAL);
+    }
     return &mbox->chans[sp->args[0]];
 }
 
