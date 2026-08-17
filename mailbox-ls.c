@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
+#include <linux/spinlock.h>
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
 #include "lock_free_fifo.h"
@@ -20,12 +21,14 @@ struct chan_info {
 struct mbox_chan_info {
     struct chan_info tx;
     struct chan_info rx;
+    bool started;
 };
 
 struct ls_mbox_priv { 
 	struct mbox_controller mbox;
     struct mbox_chan_info *ch_info;
-    phys_addr_t mbox_mem_phys;
+    spinlock_t rx_lock;
+    int irq;
     struct regmap *syscon_reg;
     u32 tx_trigger_offset;
     u32 tx_trigger_mask;
@@ -63,12 +66,20 @@ static int ls_mbox_send_data(struct mbox_chan *chan, void *data)
 
 }
 
+static bool ls_mbox_last_tx_done(struct mbox_chan *chan)
+{
+    return true;
+}
+
+static int ls_mbox_startup(struct mbox_chan *chan);
+static void ls_mbox_shutdown(struct mbox_chan *chan);
+
 static const struct mbox_chan_ops ls_mbox_ops = {
 	.send_data = ls_mbox_send_data,
     .flush = NULL,
-	.startup = NULL,
-	.shutdown = NULL,
-    .last_tx_done = NULL,
+	.startup = ls_mbox_startup,
+	.shutdown = ls_mbox_shutdown,
+    .last_tx_done = ls_mbox_last_tx_done,
     .peek_data = NULL,
 };
 
@@ -79,14 +90,12 @@ static bool rx_data_peek(struct chan_info *info,void **data)
 
 static void mbox_rx(struct ls_mbox_priv *priv,int ch_idx)
 {
+    struct mbox_chan_info *info = &priv->ch_info[ch_idx];
     void *data;
-    while(1) {
-        if(rx_data_peek(&priv->ch_info[ch_idx].rx, &data)) {
-            mbox_chan_received_data(&priv->mbox.chans[ch_idx],data);
-            lf_fifo_data_drop(priv->ch_info[ch_idx].rx.env);
-        }else {
-            break;
-        }
+    while (info->started && priv->mbox.chans[ch_idx].cl 
+        && rx_data_peek(&info->rx, &data)) {
+        mbox_chan_received_data(&priv->mbox.chans[ch_idx],data);
+        lf_fifo_data_drop(info->rx.env);
     }
 }
 
@@ -94,11 +103,49 @@ static irqreturn_t ls_mbox_irq(int irq, void *p)
 {
     struct ls_mbox_priv *priv = p;
     regmap_update_bits(priv->syscon_reg,priv->rx_intr_clr_offset,priv->rx_intr_clr_mask,priv->rx_intr_clr_mask);
+    spin_lock(&priv->rx_lock);
     for(int i=0; i < priv->mbox.num_chans; ++i)
     {
         mbox_rx(priv,i);
     }
+    spin_unlock(&priv->rx_lock);
     return IRQ_HANDLED;
+}
+
+static int ls_mbox_startup(struct mbox_chan *chan)
+{
+    struct ls_mbox_priv *priv = container_of(chan->mbox,struct ls_mbox_priv,mbox);
+    struct mbox_chan_info *info = chan->con_priv;
+    unsigned long flags;
+    int ch_idx = chan - chan->mbox->chans;
+
+    if(!info) {
+        return -EINVAL;
+    }
+
+    spin_lock_irqsave(&priv->rx_lock, flags);
+    info->started = true;
+    mbox_rx(priv, ch_idx);
+    spin_unlock_irqrestore(&priv->rx_lock, flags);
+
+    return 0;
+}
+
+static void ls_mbox_shutdown(struct mbox_chan *chan)
+{
+    struct ls_mbox_priv *priv = container_of(chan->mbox,struct ls_mbox_priv,mbox);
+    struct mbox_chan_info *info = chan->con_priv;
+    unsigned long flags;
+
+    if(!info) {
+        return;
+    }
+
+    spin_lock_irqsave(&priv->rx_lock, flags);
+    info->started = false;
+    spin_unlock_irqrestore(&priv->rx_lock, flags);
+
+    synchronize_irq(priv->irq);
 }
 
 static int count_clients_in_dt(struct device_node *controller_dn)
@@ -125,7 +172,16 @@ static void *mbox_chan_info_assign(struct chan_info *ch,void *mem)
     return mem + ALIGN(sizeof(struct lf_fifo_env) + ch->width * ch->depth, 4);
 }
 
-static void collect_mbox_channels_info(struct ls_mbox_priv *priv, struct device_node *controller_dn, struct resource *res)
+static void ls_mbox_fifo_init(struct lf_fifo_env *env, struct chan_info *ch, phys_addr_t env_phys)
+{
+    env->buf = env_phys + sizeof(struct lf_fifo_env);
+    env->rd_idx = 0;
+    env->wr_idx = 0;
+    env->length = ch->depth;
+    env->item_size = ch->width;
+}
+
+static int collect_mbox_channels_info(struct ls_mbox_priv *priv, struct device_node *controller_dn, struct resource *res)
 {
     struct device_node *client_dn;
     for_each_node_with_property(client_dn,"mboxes") {
@@ -145,20 +201,20 @@ static void collect_mbox_channels_info(struct ls_mbox_priv *priv, struct device_
             args.args[0],args.args[1],args.args[2],args.args[3],args.args[4]);
     }
     void *mem = devm_ioremap_resource(priv->mbox.dev,res);
-    for(int i=0; i<priv->mbox.num_chans; ++i) {
-        if(priv->ch_info[i].tx.width != ((struct lf_fifo_env *)mem)->item_size ||
-            priv->ch_info[i].tx.depth != ((struct lf_fifo_env *)mem)->length)
-        {
-            dev_err(priv->mbox.dev,"mbox channel %d tx params incompatible\n",i);
-        }
-        mem = mbox_chan_info_assign(&priv->ch_info[i].tx,mem);
-        if(priv->ch_info[i].rx.width != ((struct lf_fifo_env *)mem)->item_size ||
-            priv->ch_info[i].rx.depth != ((struct lf_fifo_env *)mem)->length)
-        {
-            dev_err(priv->mbox.dev,"mbox channel %d rx params incompatible\n",i);
-        }
-        mem = mbox_chan_info_assign(&priv->ch_info[i].rx,mem);
+    if(IS_ERR(mem)) {
+        dev_err(priv->mbox.dev, "Fail to remap ls-mbox share memory\n");
+        return PTR_ERR(mem);
     }
+    void *mbox_base = mem;
+    for(int i=0; i<priv->mbox.num_chans; ++i) {
+        struct chan_info *tx = &priv->ch_info[i].tx;
+
+        ls_mbox_fifo_init(mem, tx,mem - mbox_base + res->start);
+        mem = mbox_chan_info_assign(tx, mem);
+        mem = mbox_chan_info_assign(&priv->ch_info[i].rx, mem);
+    }
+    wmb();
+    return 0;
 }
 
 static struct mbox_chan *ls_mbox_xlate(struct mbox_controller *mbox,const struct of_phandle_args *sp)
@@ -183,11 +239,20 @@ static int ls_mbox_probe(struct platform_device *pdev)
         return -ENOMEM;
     }
     priv->mbox.of_xlate = ls_mbox_xlate;
+    priv->mbox.txdone_irq = false;
+    priv->mbox.txdone_poll = true;
+    priv->mbox.txpoll_period = 0;
 
     priv->ch_info = devm_kcalloc(dev,priv->mbox.num_chans,sizeof(*priv->ch_info),GFP_KERNEL);
     if(!priv->ch_info) {
         dev_err(dev, "Failed to allocate memory for ls-mbox channels info\n");
         return -ENOMEM;
+    }
+    spin_lock_init(&priv->rx_lock);
+
+    for(int i=0;i<priv->mbox.num_chans;++i)
+    {
+        priv->mbox.chans[i].con_priv = &priv->ch_info[i];
     }
 
     priv->syscon_reg = syscon_regmap_lookup_by_phandle(dev->of_node, "regmap");
@@ -202,7 +267,10 @@ static int ls_mbox_probe(struct platform_device *pdev)
         return -EINVAL;
     }
 
-    collect_mbox_channels_info(priv,dev->of_node,res);
+    int rc = collect_mbox_channels_info(priv,dev->of_node,res);
+    if(rc < 0) {
+        return rc;
+    }
 
     if(of_property_read_u32(dev->of_node,"tx-trigger-offset",&priv->tx_trigger_offset))
     {
@@ -244,14 +312,22 @@ static int ls_mbox_probe(struct platform_device *pdev)
 		dev_err(dev, "cannot get ls-mbox irq\n");
         return irq;
     }
+    priv->irq = irq;
 
     int ret = devm_request_irq(dev,irq,ls_mbox_irq,IRQF_SHARED,dev_name(dev),priv);
     if(ret < 0) {
         dev_err(dev,"Fail to request ls-mbox irq\n");
         return ret;
     }
+
+    ret = devm_mbox_controller_register(dev,&priv->mbox);
+    if(ret) {
+        dev_err(dev,"mbox controller register fail ,%d\n",ret);
+        return ret;
+    }
+
     regmap_update_bits(priv->syscon_reg,priv->rx_intr_en_offset,priv->rx_intr_en_mask,priv->rx_intr_en_mask);
-    return devm_mbox_controller_register(dev,&priv->mbox);
+    return 0;
 }
 
 static const struct of_device_id ls_mbox_dt_ids[] = {
