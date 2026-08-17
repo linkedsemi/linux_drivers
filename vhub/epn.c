@@ -9,7 +9,7 @@ static int ls_vhub_epn_xfer_complete(struct ls_vhub_ep *epn)
     struct dwc3_trb *trb;
 
     req = next_request(&epn->req_list);
-    epn->transfer_started = 0;
+    epn->active = 0;
     epn->res_idx = 0;
 
     if (!req || !epn->enabled)
@@ -46,6 +46,11 @@ int ls_vhub_epn_handle(struct ls_vhub *vhub, const union evt_buf *evt)
     enum ep_evt evt_type = evt->depevt.ep_evt_type;
     u8 ep_num = evt->depevt.phy_ep_num;
     struct ls_vhub_ep *ep = &vhub->ep_pool.eps[ep_num];
+
+    if (!ep->enabled) {
+        vhub_dbg_ep(ep, "drop epn event %d: endpoint disabled\n", evt_type);
+        return 0;
+    }
 
     switch (evt_type) {
     case DEPEVT_XferComplete:
@@ -94,11 +99,13 @@ static int ls_vhub_epn_disable(struct usb_ep *ep)
     ls_vhub_lock(vhub, &flags);
 
     ls_vhub_ep_stop_transfer(epn);
+    if (epn->stall)
+        ls_vhub_ep_clear_stall(epn);
     epn->stall = 0;
-    epn->wedge = 0;
     ls_vhub_ep_disable(epn);
-    if (epn->map)
-        epn->map->value = 0;
+    epn->wedge = 0;
+    epn->delay_start = 0;
+    ls_vhub_ep_unmap(epn);
 
     while (!list_empty(&epn->req_list)) {
         struct ls_vhub_req *req = next_request(&epn->req_list);
@@ -187,7 +194,7 @@ int ls_vhub_epn_kick_transfer(struct ls_vhub_ep *epn)
     }
 
     /* start transfer */
-    ret = ls_vhub_ep_start_transfer(epn, epn->number, epn->trb_dma, 0);
+    ret = ls_vhub_ep_start_transfer(epn, epn->trb_dma, 0);
     if (ret) {
         /* stop transfer */
         vhub_dbg_ep(epn, "kick transfer: start failed\n");
@@ -349,7 +356,7 @@ int ls_vhub_epn_init(struct ls_vhub *vhub, struct ls_vhub_dev *dev, struct ls_vh
     ep->ctrl = false;
     ep->resource = false;
     ep->delay_start = false;
-    ep->transfer_started = false;
+    ep->active = false;
     ep->dev = dev;
     ep->vhub = vhub;
 

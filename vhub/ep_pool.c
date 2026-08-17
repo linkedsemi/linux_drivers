@@ -40,7 +40,6 @@ int ls_vhub_ep_pool_init(struct ls_vhub *vhub, u8 ep_num)
         /* ep bind map reg */
         ep->map = &ep_pool->map_table[map_idx];
         ep->vhub = vhub;
-        vhub_dbg_vhub(vhub, "ep = %d, map_idx = %d, map = %px\n", i, map_idx, ep->map);
     }
 
     return 0;
@@ -64,5 +63,5 @@ void ls_vhub_ep_free(struct ls_vhub_ep_pool *ep_pool, struct ls_vhub_ep *ep)
 {
     (void)ep_pool;
     ep->used = 0;
-    ep->map->value = 0;
+    ls_vhub_ep_unmap(ep);
 }

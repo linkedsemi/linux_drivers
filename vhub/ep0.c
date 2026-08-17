@@ -12,35 +12,64 @@ static struct usb_endpoint_descriptor ep0_desc = {
     .bEndpointAddress = 0
 };
 
-static inline struct ls_vhub_ctrl_ep *ls_vhub_cur_ctrl_ep(struct ls_vhub_ep *ep)
+static inline struct ls_vhub_ctrl_ep *ep0_ctrl(struct ls_vhub_ep *ep)
 {
     if (ep->common)
         return &ep->vhub->common_ep0;
     if (ep->dev)
         return &ep->dev->ep0;
-
     return &ep->vhub->ep0;
+}
+
+static inline struct ls_vhub_ep *ep0_xfer_out(struct ls_vhub_ep *ep)
+{
+    return (ep->number & 1) ? ep - 1 : ep;
+}
+
+static inline struct ls_vhub_ep *ep0_req_ep(struct ls_vhub_ep *ep)
+{
+    struct ls_vhub_ep *out = ep0_xfer_out(ep);
+    struct ls_vhub_dev *dev = out->vhub->addr0_dev;
+
+    if (out->common && dev)
+        return dev->ep0.out;
+    return out;
+}
+
+static inline struct ls_vhub_dev *ep0_owner_dev(struct ls_vhub_ep *ep)
+{
+    return ep->dev ? ep->dev : ep->vhub->addr0_dev;
+}
+
+static inline struct ls_vhub_ctrl_ep *ep0_dev_ctrl(struct ls_vhub_dev *dev)
+{
+    return (dev->vhub->addr0_dev == dev) ? dev->common_ep0 : &dev->ep0;
 }
 
 static int ls_vhub_ep0_out_start(struct ls_vhub_ep *ep)
 {
     ls_vhub_ep_prepare_trb(&ep->trb->trb[0], ep->trb_dma, 8, DWC3_TRBCTL_CONTROL_SETUP, false);
-    return ls_vhub_ep_start_transfer(ep, ep->number, ep->trb_dma, 0);
+    return ls_vhub_ep_start_transfer(ep, ep->trb_dma, 0);
 }
 
-static int ls_vhub_ep0_stall_and_restart(struct ls_vhub_ep *ep)
+int ls_vhub_ep0_stall_and_restart(struct ls_vhub_ep *ep)
 {
+    struct ls_vhub_ctrl_ep *ctrl_ep = ep0_ctrl(ep);
+
+    if (!ep->enabled)
+        return 0;
+
     /* stall ep0 */
-    struct ls_vhub_ctrl_ep *ctrl_ep = ls_vhub_cur_ctrl_ep(ep);
     ls_vhub_ep_set_halt(ep, 1);
     /* switch setup state, prepare receive setup packet */
     ctrl_ep->state = EP0_SETUP_PHASE;
+
     return ls_vhub_ep0_out_start(ep);
 }
 
 static void ls_vhub_ep0_xfer_status(struct ls_vhub *vhub, struct ls_vhub_ep *ep)
 {
-    struct ls_vhub_ctrl_ep *ctrl_ep = ls_vhub_cur_ctrl_ep(ep);
+    struct ls_vhub_ctrl_ep *ctrl_ep = ep0_ctrl(ep);
 
     if (ctrl_ep->three_stage_setup == true) {
         /* three stage, send or receive zlp */
@@ -48,7 +77,7 @@ static void ls_vhub_ep0_xfer_status(struct ls_vhub *vhub, struct ls_vhub_ep *ep)
     } else {
         ls_vhub_ep_prepare_trb(&ep->trb->trb[0], ep->trb_dma, 0, DWC3_TRBCTL_CONTROL_STATUS2, false);
     }
-    ls_vhub_ep_start_transfer(ep, ep->number, ep->trb_dma, 0);
+    ls_vhub_ep_start_transfer(ep, ep->trb_dma, 0);
 }
 
 static int ls_vhub_ep0_map_req(struct ls_vhub *vhub, struct ls_vhub_req *req)
@@ -80,7 +109,6 @@ static int ls_vhub_ep0_xfer_data(struct ls_vhub *vhub, struct ls_vhub_ep *ep, st
             trb_len = ep->endpoint.maxpacket;
         ls_vhub_ep_prepare_trb(&ep->trb->trb[0], vhub->bounce_dma, trb_len, DWC3_TRBCTL_CONTROL_DATA, false);
     } else if (!IS_ALIGNED(req->request.length, ep->endpoint.maxpacket) && (req->dir == 0)) {
-        /* 长度不为 maxpacket 整数倍的包，且是 out 方向，需要最后一个 trb 补齐 */
         u32 maxpacket = ep->endpoint.maxpacket;
         u32 rem = req->request.length % maxpacket;
         ret = ls_vhub_ep0_map_req(vhub, req);
@@ -90,7 +118,6 @@ static int ls_vhub_ep0_xfer_data(struct ls_vhub *vhub, struct ls_vhub_ep *ep, st
         /* align to mps */
         ls_vhub_ep_prepare_trb(&ep->trb->trb[1], vhub->bounce_dma, maxpacket - rem, DWC3_TRBCTL_CONTROL_DATA, false);
     } else if (IS_ALIGNED(req->request.length, ep->endpoint.maxpacket) && req->request.length && req->request.zero) {
-        /* 最后一包等于 mps, 且需要收发 zlp */
         ret = ls_vhub_ep0_map_req(vhub, req);
         if (ret)
             return ret;
@@ -108,7 +135,7 @@ static int ls_vhub_ep0_xfer_data(struct ls_vhub *vhub, struct ls_vhub_ep *ep, st
     }
 
     /* start transfer */
-    ret = ls_vhub_ep_start_transfer(ep, ep->number, ep->trb_dma, 0);
+    ret = ls_vhub_ep_start_transfer(ep, ep->trb_dma, 0);
     if (ret) {
         dev_err(vhub_ep_dev(ep), "EP0 start transfer fail, %d!!\n", ret);
     }
@@ -138,7 +165,7 @@ static int ls_vhub_ep0_setup(struct ls_vhub *vhub, const union evt_buf *evt)
 {
     int ret = -EINVAL;
     struct ls_vhub_ep *ep = &vhub->ep_pool.eps[evt->depevt.phy_ep_num];
-    struct ls_vhub_ctrl_ep *ctrl_ep = ls_vhub_cur_ctrl_ep(ep);
+    struct ls_vhub_ctrl_ep *ctrl_ep = ep0_ctrl(ep);
     struct usb_ctrlrequest *setup_packet = (struct usb_ctrlrequest *)ep->trb;
 
     if (ep->dev && !ep->dev->enabled) {
@@ -158,25 +185,11 @@ out:
     return ret;
 }
 
-static inline struct ls_vhub_ep *ep0_pair_out(struct ls_vhub *vhub, u8 ep_num)
-{
-    struct ls_vhub_ep *ep = &vhub->ep_pool.eps[ep_num];
-    return (ep_num & 1) ? ep - 1 : ep;
-}
-
-static struct ls_vhub_ep *ep0_req_owner(struct ls_vhub *vhub, struct ls_vhub_ep *ep0_out)
-{
-    if (ep0_out->common && vhub->address && vhub->addr0_dev)
-        return vhub->addr0_dev->ep0.out;
-    return ep0_out;
-}
-
 static void ls_vhub_ep0_data_complete(struct ls_vhub *vhub, const union evt_buf *evt)
 {
-    u8 ep_num = evt->depevt.phy_ep_num;
-    struct ls_vhub_ep *ep0_xfer = &vhub->ep_pool.eps[ep_num];
-    struct ls_vhub_ep *ep0_out = ep0_pair_out(vhub, ep_num);
-    struct ls_vhub_ep *ep0_req = ep0_req_owner(vhub, ep0_out);
+    struct ls_vhub_ep *ep0_xfer = &vhub->ep_pool.eps[evt->depevt.phy_ep_num];
+    struct ls_vhub_ep *ep0_out = ep0_xfer_out(ep0_xfer);
+    struct ls_vhub_ep *ep0_req = ep0_req_ep(ep0_xfer);
     struct dwc3_trb *trb = ep0_xfer->trb->trb;
     struct ls_vhub_req *req;
     u32 status, remain, xfer_len;
@@ -210,28 +223,34 @@ static void ls_vhub_ep0_data_complete(struct ls_vhub *vhub, const union evt_buf 
 
 static void ls_vhub_ep0_status(struct ls_vhub *vhub, const union evt_buf *evt)
 {
-    u8 ep_num = evt->depevt.phy_ep_num & ~BIT(0);
-    struct ls_vhub_ep *ep0_out = &vhub->ep_pool.eps[ep_num];
-    struct ls_vhub_ctrl_ep *ctrl_ep = ls_vhub_cur_ctrl_ep(ep0_out);
+    struct ls_vhub_ep *ep = &vhub->ep_pool.eps[evt->depevt.phy_ep_num];
+    struct ls_vhub_ep *ep0_out = ep0_xfer_out(ep);
+    struct ls_vhub_ep *ep0_req = ep0_req_ep(ep);
+    struct ls_vhub_ctrl_ep *ctrl_ep = ep0_ctrl(ep0_out);
+    struct ls_vhub_req *req;
 
     /* update ep0 state */
     ctrl_ep->state = EP0_SETUP_PHASE;
+    /* a detaching udc_pullup(0) may be waiting for this transfer to end */
 
-    struct ls_vhub_req *req = next_request(&ep0_out->req_list);
+    req = next_request(&ep0_req->req_list);
     if (req != NULL) {
         /* two stage transfer complete */
-        ls_vhub_ep_gadget_giveback(ep0_out, req, 0);
+        ls_vhub_ep_gadget_giveback(ep0_req, req, 0);
     }
-    /* prepare reveice next setup ppacket */
+    /* prepare receive next setup packet */
     ls_vhub_ep0_out_start(ep0_out);
+
+    if (ep0_out->common && vhub->addr0_dev && vhub->addr0_dev->address)
+        vhub->addr0_dev = NULL;
 }
 
 static void ls_vhub_ep0_xfer_notready(struct ls_vhub *vhub, const union evt_buf *evt)
 {
     u8 ep_num = evt->depevt.phy_ep_num;
     struct ls_vhub_ep *ep = &vhub->ep_pool.eps[ep_num];
-    struct ls_vhub_ctrl_ep *ctrl_ep = ls_vhub_cur_ctrl_ep(ep);
-    struct ls_vhub_dev *dev = ep->dev;
+    struct ls_vhub_ctrl_ep *ctrl_ep = ep0_ctrl(ep);
+    struct ls_vhub_dev *dev = ep0_owner_dev(ep);
 
     switch (evt->depevt.evt_status) {
     case DEPEVT_STATUS_CONTROL_DATA:
@@ -243,7 +262,7 @@ static void ls_vhub_ep0_xfer_notready(struct ls_vhub *vhub, const union evt_buf 
         vhub_dbg_ep(ep, "ep0 xfer notready ep %d: CONTROL_STATUS\n", ep_num);
         /* upper layer delayed status */
         if (dev && dev->delayed_status) {
-            if (!list_empty(&ctrl_ep->out->req_list)) {
+            if (!list_empty(&ep0_req_ep(ep)->req_list)) {
                 dev->delayed_status = 0;
                 usb_gadget_set_state(dev->gadget, USB_STATE_CONFIGURED);
                 ls_vhub_ep0_xfer_status(vhub, ep);
@@ -260,9 +279,9 @@ static void ls_vhub_ep0_xfer_notready(struct ls_vhub *vhub, const union evt_buf 
 static void ls_vhub_ep0_xfer_complete(struct ls_vhub *vhub, const union evt_buf *evt)
 {
     struct ls_vhub_ep *ep = &vhub->ep_pool.eps[evt->depevt.phy_ep_num];
-    struct ls_vhub_ctrl_ep *ctrl_ep = ls_vhub_cur_ctrl_ep(ep);
+    struct ls_vhub_ctrl_ep *ctrl_ep = ep0_ctrl(ep);
 
-    ep->transfer_started = 0;
+    ep->active = 0;
     ep->res_idx = 0;
 
     switch (ctrl_ep->state) {
@@ -293,17 +312,18 @@ int ls_vhub_ep0_queue_req(struct ls_vhub_ep *ep0, struct ls_vhub_req *req)
         return -ENOTCONN;
     }
 
+    if (dev && dev->address == 0 && dev != vhub->addr0_dev)
+        return -ENODEV;
+
     req->request.actual	= 0;
     req->request.status	= -EINPROGRESS;
 
     list_add_tail(&req->node, &ep0->req_list);
 
-    /* get actual transfer ep0 */
-    if (dev && dev->address == 0) {
+    if (dev && dev->address == 0)
         ep0 = vhub->common_ep0.out;
-    }
 
-    ctrl_ep = ls_vhub_cur_ctrl_ep(ep0);
+    ctrl_ep = ep0_ctrl(ep0);
     /* current dir */
     req->dir = ctrl_ep->expect_in;
 
@@ -400,7 +420,7 @@ static int ls_vhub_ep_set_wedge(struct usb_ep *ep)
 static const struct usb_ep_ops _ep0_ops = {
     .alloc_request = ls_vhub_ep_alloc_request,
     .free_request = ls_vhub_ep_free_request,
-    .queue = ls_vhub_ep0_queue, // gadget driver call
+    .queue = ls_vhub_ep0_queue,
     .dequeue = ls_vhub_ep_dequeue,
     .set_halt = ls_vhub_ep0_set_halt,
     .set_wedge = ls_vhub_ep_set_wedge,
@@ -409,6 +429,24 @@ static const struct usb_ep_ops _ep0_ops = {
 int ls_vhub_ep0_handle(struct ls_vhub *vhub, const union evt_buf *evt)
 {
     enum ep_evt evt_type = evt->depevt.ep_evt_type;
+    struct ls_vhub_ep *ep = &vhub->ep_pool.eps[evt->depevt.phy_ep_num];
+
+    if (!ep->enabled) {
+        vhub_dbg_ep(ep, "drop ep0 event %d: endpoint disabled\n", evt_type);
+        return 0;
+    }
+
+    if (ep->dev && !ep->dev->enabled) {
+        vhub_dbg_ep(ep, "drop ep0 event %d: device disabled\n", evt_type);
+        return 0;
+    }
+
+    if (ep->common && vhub->addr0_dev && vhub->addr0_dev->enabled == false) {
+        vhub_dbg_ep(ep, "drop ep0 event %d: addr0 device disabled\n", evt_type);
+        ls_vhub_ep0_stall_and_restart(ep);
+        vhub->addr0_dev = NULL;
+        return 0;
+    }
 
     switch (evt_type) {
     case DEPEVT_XferComplete:
@@ -439,6 +477,8 @@ int ls_vhub_ep0_init(struct ls_vhub *vhub, struct ls_vhub_dev *dev, struct ls_vh
     ep->ctrl = true;
     ep->dev = dev;
     ep->vhub = vhub;
+    snprintf(ep->name, sizeof(ep->name), "ep%u%s",
+             ep->number >> 1, (ep->number & 1) ? "in" : "out");
 
     if (dev) {
         /* insert dev ep list */
