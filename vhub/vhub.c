@@ -284,7 +284,7 @@ static int ls_vhub_txfifo_ram_depth(struct ls_vhub *vhub)
     return ram_depth;
 }
 */
-
+/*
 static int ls_vhub_ep_txfifo_resize(struct ls_vhub_ep *ep)
 {
     if (ep->ctrl) {
@@ -309,6 +309,7 @@ static int ls_vhub_ep_txfifo_resize(struct ls_vhub_ep *ep)
 
     return 0;
 }
+*/
 
 int ls_vhub_ep_start_transfer(struct ls_vhub_ep *ep, dma_addr_t trb, u16 stream_id)
 {
@@ -335,11 +336,7 @@ static int __ls_vhub_ep_enable(struct ls_vhub *vhub, struct ls_vhub_ep *ep, u8 a
     const struct usb_endpoint_descriptor *desc = ep->endpoint.desc;
 
     dev_dbg(&vhub->pdev->dev, "Enabling endpoint %d, max packet size: %d, type = %d, bInterval = %d\n", ep->number, le16_to_cpu(desc->wMaxPacketSize), usb_endpoint_type(desc), desc->bInterval);
-    /* fifo resize */
-    if (ls_vhub_ep_txfifo_resize(ep) != 0) {
-        dev_dbg(&vhub->pdev->dev, "endpoint[%d] resize fail!!\n", ep->number);
-    }
-
+    /* TODO: fifo resize */
     ret = dwc3_ep_config(vhub, ep->number, desc, action);
 
     if (!ret && !ep->resource) {
@@ -1109,16 +1106,19 @@ static irqreturn_t ls_vhub_irq_thread(int irq, void *arg)
     u32 event;
     unsigned long flags;
 
+    local_bh_disable();
+    ls_vhub_lock(vhub, &flags);
     while (kfifo_get(&vhub->fifo, &event)) {
         evt = (union evt_buf *)&event;
-        ls_vhub_lock(vhub, &flags);
         if (EVT_IS_DEPEVT(evt)) {
             dwc3_endpoint_event(vhub, evt);
         } else {
             dwc3_dev_event(vhub, evt);
         }
-        ls_vhub_unlock(vhub, &flags);
     }
+    ls_vhub_unlock(vhub, &flags);
+    /* 与上面的 local_bh_disable() 配对，恢复 softirq, 若当前 CPU 有 pending softirq，会在这里被处理 */
+    local_bh_enable(); 
 
     /* unmask interrupt */
     size_t size = vhub_readl(vhub->regs, DWC3_GEVNTSIZ(0));
