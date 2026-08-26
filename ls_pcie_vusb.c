@@ -1355,12 +1355,12 @@ static int pcie_vusb_reset(struct ls_pcie_vusb *vusb, struct xhci_op_regs *regs)
     vusb->event_ring.pcs = 1;
     spin_unlock(&vusb->event_ring.lock);
 
-    regs->command = 0;
     regs->status = USBSTS_HCH;
     regs->dcbaa_ptr = 0;
     regs->config_reg = 0;
     regs->dev_notification = 0;
     regs->cmd_ring = 0;
+    regs->command = 0; // clear command reg, wakeup xhci host driver
 
     regs->port[0].portsc = PLS_RX_DETECT << PORTSC_PLS_SHIFT | PORTSC_PP;
 
@@ -1405,8 +1405,6 @@ static int op_cmd_reg_handle(struct pcie_vusb_reg_info *reg_info, uint32_t data)
     }
 
     vusb->cur_cmd = data & (USBCMD_RS | USBCMD_INTE | USBCMD_HSEE | USBCMD_EWE);
-    /* 镜像 USBCMD，便于 xhci-hcd 回读；HCRST 为脉冲位，复位路径已清零 */
-    regs->command = data & ~USBCMD_HCRST;
 
     return 0;
 }
