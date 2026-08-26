@@ -685,7 +685,7 @@ static int ls_pcie_vusb_post_event(struct ls_pcie_vusb *vusb, struct xhci_trb *t
     struct xhci_runtime_regs *rt = vusb->base + LS_PCOE_VUSB_XHCI_RT_OFFSET + LS_PCIE_VUSB_CPU_WR_OFFSET;
     struct xhci_trb *vtrb = vusb->event_ring.trb;
     uint64_t next_enq;
-    
+
     spin_lock(&vusb->event_ring.lock);
 
     next_enq = vusb->event_ring.enq_addr + sizeof(struct xhci_trb);
@@ -2483,6 +2483,8 @@ static int ls_pcie_vusb_cmd_handle(struct ls_pcie_vusb *vusb)
 
         /* update deq point */
         vusb->crcr.deq_addr += sizeof(struct xhci_trb);
+        /* Process only one command at a time to avoid command buildup in the FIFO, which could cause synchronization issues */
+        break;
     }
 
     return 0;
@@ -2594,7 +2596,7 @@ static int ls_pcie_vusb_ep_handle(struct ls_pcie_vusb *vusb, uint8_t slot_id, ui
                                     sizeof(struct xhci_trb));
 
         uint32_t control = le32_to_cpu(trb->field[3]);
-        
+
         if (ep->ep_ring.ccs != (control & TRB_CYCLE))
             break;
 
