@@ -113,7 +113,6 @@ static int dwc3_dep_command(struct ls_vhub *vhub, u8 phy_ep_idx, u32 *cmd,
     vhub_writel(vhub->regs, DWC3_DEPCMD(phy_ep_idx), *cmd);
 
     do {
-        udelay(1);
         value = vhub_readl(vhub->regs, DWC3_DEPCMD(phy_ep_idx));
         if (!(value & DWC3_DEPCMD_CMDACT)) {
             switch (DWC3_DEPCMD_STATUS(value))
@@ -131,6 +130,7 @@ static int dwc3_dep_command(struct ls_vhub *vhub, u8 phy_ep_idx, u32 *cmd,
             }
             break;
         }
+        udelay(1);
     } while (--retries);
     *cmd = value;
 
@@ -395,11 +395,13 @@ static void ls_vhub_reset_addressed_eps(struct ls_vhub *vhub)
         ls_vhub_ep_unmap(vhub->epn.ep);
         /* remove internal requests */
         list_del_init(&vhub->epn.req.node);
+        vhub->epn.notify_pending = false;
     }
 }
 
 static void ls_vhub_reset_port_state(struct ls_pcie_vhub_port *port)
 {
+    /* remain connect and power status */
     port->portsc.status &= USB_PORT_STAT_CONNECTION | USB_PORT_STAT_POWER;
     port->portsc.change = 0;
 }
@@ -581,10 +583,22 @@ static void ls_vhub_ep0_req_complete(struct usb_ep *ep, struct usb_request *req)
     /* internel req, do nothing */
 }
 
+static void ls_vhub_notify_update(struct ls_vhub *vhub);
+
 static void ls_vhub_ep1_req_complete(struct usb_ep *ep, struct usb_request *req)
 {
     struct ls_vhub_ep *ep1 = container_of(ep, struct ls_vhub_ep, endpoint);
+    struct ls_vhub *vhub = ep1->vhub;
+    unsigned long flags;
+
     vhub_dbg_ep(ep1, "ep1 req complete: status = %d, actual = %d\n", req->status, req->actual);
+
+    if (!vhub->epn.notify_pending)
+        return;
+
+    ls_vhub_lock(vhub, &flags);
+    ls_vhub_notify_update(vhub);
+    ls_vhub_unlock(vhub, &flags);
 }
 
 static int ls_vhub_ep0_replay(struct ls_vhub *vhub, void *data, size_t len)
@@ -735,12 +749,16 @@ static int ls_vhub_set_config(struct ls_vhub *vhub, u16 config)
         ls_vhub_ep_disable(vhub->epn.ep);
         ls_vhub_ep_unmap(vhub->epn.ep);
         list_del_init(&vhub->epn.req.node);
+        vhub->epn.notify_pending = false;
         return 0;
     }
 
     /* enable vhub self ep1 */
     ls_vhub_ep_enable(vhub->epn.ep);
     ls_vhub_ep_map(vhub->epn.ep);
+
+    if (vhub->epn.notify_pending)
+        ls_vhub_notify_update(vhub);
 
     return 0;
 }
@@ -830,13 +848,18 @@ static void ls_vhub_notify_update(struct ls_vhub *vhub)
     struct ls_vhub_req *req = &vhub->epn.req;
     u8 bitmap = 0;
 
-    if (!ep || !vhub->epn.buf || !ep->enabled)
-        return;
-
-    if (!list_empty(&req->node)) {
-        vhub_error_vhub(vhub, "ep1 req is busy, skip notify\n");
+    if (!ep || !vhub->epn.buf || !ep->enabled) {
+        vhub->epn.notify_pending = true;
         return;
     }
+
+    if (!list_empty(&req->node)) {
+        vhub->epn.notify_pending = true;
+        vhub_dbg_vhub(vhub, "ep1 busy, keep pending\n");
+        return;
+    }
+
+    vhub->epn.notify_pending = false;
 
     for (int i = 0; i < vhub->ports_num; i++) {
         if (vhub->ports[i].portsc.change)
@@ -1259,6 +1282,7 @@ static int ls_vhub_endpoint1_init(struct ls_vhub *vhub)
     vhub->epn.buf_len = 512;
     vhub->epn.req.internel = true;
     vhub->epn.req.dir = true;
+    vhub->epn.notify_pending = false;
     INIT_LIST_HEAD(&vhub->epn.req.node);
 
     return 0;

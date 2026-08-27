@@ -12,12 +12,6 @@
 #include <linux/kernel.h>
 #include <linux/printk.h>
 
-/*
- * ============================================================================
- *  Register Base Addresses & Ranges
- * ============================================================================
- */
-
 #define DWC3_GLOBALS_REGS_START     0xc100
 #define DWC3_GLOBALS_REGS_END       0xc6ff
 #define DWC3_DEVICE_REGS_START      0xc700
@@ -29,12 +23,6 @@
 #define DWC3_XHCI_REGS_END          0x7fff
 
 #define VHUB_EP_MAP_REGS_START      0xcd00
-
-/*
- * ============================================================================
- *  Global Registers
- * ============================================================================
- */
 
 #define DWC3_GSBUSCFG0              0xc100
 #define DWC3_GSBUSCFG1              0xc104
@@ -79,8 +67,6 @@
 #define DWC3_GUCTL3                 0xc60c
 #define DWC3_GFLADJ                 0xc630 // Frame Length Adj, REFCLK_* fields LPM/Hibernation only
 
-
-
 /* HWPARAMS0 field decode */
 #define DWC3_HWPARAMS0_MDWIDTH(n)   (((n) >> 8) & 0xff)
 /* HWPARAMS1 field decode */
@@ -95,7 +81,6 @@
 #define DWC3_GUSB2PHYACC(n)         (0xc280 + ((n) * 0x04))
 #define DWC3_GUSB2PHYACC_ULPI(n)   (0xc280 + ((n) * 0x04))
 
-/* GUSB2PHYACC_ULPI bits */
 #define DWC3_ULPI_PHYACC_NEWREGREQ  BIT(25)
 #define DWC3_ULPI_PHYACC_VSTSDONE   BIT(24)
 #define DWC3_ULPI_PHYACC_VSTSBSY    BIT(23)
@@ -103,12 +88,6 @@
 #define DWC3_ULPI_PHYACC_REGADDR(n) (((n) & 0x3f) << 16)
 #define DWC3_ULPI_PHYACC_EXTREGADDR(n) (((n) & 0xff) << 8)
 #define DWC3_ULPI_PHYACC_REGDATA(n) ((n) & 0xff)
-
-/*
- * ============================================================================
- *  Device Registers
- * ============================================================================
- */
 
 #define DWC3_DCFG                   0xc700 // Device Config, DevSpd=HS/FS in USB 2.0-only mode
 #define DWC3_DCTL                   0xc704 // Device Control, L1HibernationEn/KeepConnect always 0 (EN_PWROPT=0)
@@ -125,12 +104,6 @@
 #define DWC3_DEPCMDPAR0(n)          (DWC3_DEP_BASE(n) + 0x08)
 #define DWC3_DEPCMD(n)              (DWC3_DEP_BASE(n) + 0x0c)
 
-/*
- * ============================================================================
- *  Event Buffer Registers
- * ============================================================================
- */
-
 #define DWC3_GEVNTADRLO(n)          (0xc400 + ((n) * 0x10))
 #define DWC3_GEVNTADRHI(n)          (0xc404 + ((n) * 0x10))
 #define DWC3_GEVNTSIZ(n)            (0xc408 + ((n) * 0x10))
@@ -142,24 +115,12 @@
 #define DWC3_GEVNTCOUNT_MASK        0xfffc
 #define DWC3_EVENT_BUFFERS_SIZE     4096
 
-/*
- * ============================================================================
- *  DCTL (Device Control) Bits
- * ============================================================================
- */
-
 #define DWC3_DCTL_RUN_STOP          BIT(31)
 #define DWC3_DCTL_CSFTRST           BIT(30)
 #define DWC3_DCTL_LSFTRST           BIT(29)
 #define DWC3_DCTL_ULSTCHNGREQ_MASK  (0x0f << 5)
 #define DWC3_DCTL_ULSTCHNGREQ(n)    (((n) << 5) & DWC3_DCTL_ULSTCHNGREQ_MASK)
 #define DWC3_DCTL_TSTCTRL_MASK      (0xf << 1)
-
-/*
- * ============================================================================
- *  DCFG / DSTS Bits
- * ============================================================================
- */
 
 #define DWC3_DCFG_DEVSPD(n)         ((n) & 0x7)        /* [2:0] */
 #define DWC3_DCFG_DEVSPD_HS         0
@@ -193,7 +154,6 @@
 #define DWC3_GCTL_GBLHIBERNATIONEN  BIT(1)
 #define DWC3_GCTL_DSBLCLKGTNG       BIT(0)
 
-/* DEVTEN fields */
 #define DWC3_DEVTEN_L1L2L3EVTEN(n)  (((n) & 0x1f) << 12) /* [16:12] */
 #define DWC3_DEVTEN_VNDRDEVTSTRCVEDEN   BIT(12)
 #define DWC3_DEVTEN_EVNTOVERFLOWEN      BIT(11)
@@ -208,7 +168,6 @@
 #define DWC3_DEVTEN_USBRSTEN            BIT(1)
 #define DWC3_DEVTEN_DISCONNEVTEN        BIT(0)
 
-/* GSTS (Global Status) bits */
 #define DWC3_GSTS_BUSERRADDRVLD     BIT(4)
 #define DWC3_GSTS_CSRTRANS          BIT(5)
 #define DWC3_GSTS_DEVICEINT         BIT(6)
@@ -227,19 +186,7 @@
 #define DWC3_GDBGFIFOSPACE_NUM(n)       ((n) & 0x1f)            /* [4:0] 物理端点号 */
 #define DWC3_GDBGFIFOSPACE_TYPE(n)      (((n) << 5) & 0x1e0)    /* [8:5] FIFO类型：0=TXFIFO, 1=RXFIFO, 2=TXREQQ */
 
-/*
- * ============================================================================
- *  DALEPENA Bits
- * ============================================================================
- */
-
 #define DWC3_DALEPENA_EP(n)         BIT(n)
-
-/*
- * ============================================================================
- *  DEPCMD (Device Endpoint Command) Bits
- * ============================================================================
- */
 
 #define DWC3_DEPCMD_DEPSTARTCFG     (0x09 << 0)
 #define DWC3_DEPCMD_ENDTRANSFER     (0x08 << 0)
@@ -264,12 +211,6 @@
 #define DWC3_DEPCMD_CMDACT          BIT(10)
 #define DWC3_DEPCMD_CMDIOC          BIT(8)
 
-/*
- * ============================================================================
- *  DEPCFG (Device Endpoint Configuration) Bits
- * ============================================================================
- */
-
 /* DEPCFG parameter 1 */
 #define DWC3_DEPCFG_INT_NUM(n)          (((n) & 0x1f) << 0)
 #define DWC3_DEPCFG_XFER_COMPLETE_EN    BIT(8)
@@ -288,19 +229,7 @@
 #define DWC3_DEPCFG_BURST_SIZE(n)       (((n) & 0xf) << 22)
 #define DWC3_DEPCFG_ACTION(n)           (((n) & 0x3) << 30)
 
-/*
- * ============================================================================
- *  DEPXFERCFG Bits
- * ============================================================================
- */
-
 #define DWC3_DEPXFERCFG_NUM_XFER_RES(n) ((n) & 0xffff)
-
-/*
- * ============================================================================
- *  TRB (Transfer Request Block) Definitions
- * ============================================================================
- */
 
 /* TRB Control bits */
 #define DWC3_TRB_CTRL_HWO               BIT(0)
@@ -339,12 +268,6 @@
 #define DWC3_NUM_EPS_MASK               (0x3f << 12)
 #define DWC3_NUM_EPS(hwparams3)         ((hwparams3 & (DWC3_NUM_EPS_MASK)) >> 12)
 
-/*
- * ============================================================================
- *  Event Types
- * ============================================================================
- */
-
 /* Device events */
 #define DWC3_DEVICE_EVENT_DISCONNECT            0
 #define DWC3_DEVICE_EVENT_RESET                 1
@@ -380,12 +303,6 @@ enum ep_evt {
 #define DWC3_LINK_STATE_RESET           0x0e
 #define DWC3_LINK_STATE_RESUME          0x0f
 
-/*
- * ============================================================================
- *  TRB Data Structures
- * ============================================================================
- */
-
 struct dwc3_trb {
     u32 bptrl;
     u32 bptrh;
@@ -397,22 +314,6 @@ struct ls_vhub_ep_trb {
     struct dwc3_trb trb[2];
 };
 
-/*
- * ============================================================================
- *  Event Buffer
- * ============================================================================
- */
-
-/*
- * DWC3 event buffer entry — bit 0 discriminates endpoint vs device event.
- *
- * DWC3 standard:  bit 0 = 0 → endpoint event
- *                 bit 0 = 1 → device event
- *
- * The two structs below provide dual views of the same 32-bit event word.
- * Field is_dep reads bit 0: 0 means this is a dep (endpoint) event,
- * 1 means this is a device event (hence the ! in EVT_IS_DEPEVT).
- */
 union evt_buf {
     /* Endpoint event view (bit 0 == 0) */
     struct {
@@ -435,12 +336,6 @@ union evt_buf {
     } devt;
 };
 
-/*
- * EVT_IS_DEPEVT returns true (non-zero) for endpoint events.
- *
- * DWC3 standard: bit 0 = 0 → endpoint event, bit 0 = 1 → device event.
- * is_dep reads bit 0, so endpoint events have is_dep == 0, and !0 == 1.
- */
 #define EVT_IS_DEPEVT(evt)  (!(evt)->depevt.is_dep)
 
 struct event_buffer {
@@ -450,12 +345,6 @@ struct event_buffer {
     u32 dequeue;
 };
 
-/*
- * ============================================================================
- *  EP Map Register
- * ============================================================================
- */
-
 union ls_vhub_ep_map {
     u32 value;
     struct {
@@ -464,12 +353,6 @@ union ls_vhub_ep_map {
         u32 rsvd     : 21;
     };
 };
-
-/*
- * ============================================================================
- *  Hardware Parameters
- * ============================================================================
- */
 
 struct dwc3_hwparams {
     u32 hwparams0;
@@ -483,12 +366,6 @@ struct dwc3_hwparams {
     u32 hwparams8;
     u32 hwparams9;
 };
-
-/*
- * ============================================================================
- *  Core VHub Data Structures
- * ============================================================================
- */
 
 /* EP0 state machine */
 enum ls_vhub_ep0_state {
@@ -509,10 +386,6 @@ enum ep_config_action {
 struct ls_vhub_dev;
 struct ls_vhub;
 
-/*
- * USB request wrapper — extends struct usb_request with tracking fields
- * for DMA mapping, transfer direction, chaining, and internal allocation.
- */
 struct ls_vhub_req {
     struct usb_request request;
     struct list_head node;
@@ -522,10 +395,6 @@ struct ls_vhub_req {
     bool internel : 1;
 };
 
-/*
- * Virtual endpoint — a software endpoint that maps to a physical DWC3
- * endpoint via the EP map register.
- */
 struct ls_vhub_ep {
     struct usb_ep endpoint;
     struct ls_vhub_dev *dev;
@@ -549,10 +418,6 @@ struct ls_vhub_ep {
     bool delay_start : 1;
 };
 
-/*
- * Physical endpoint pool — manages the 32 DWC3 physical endpoints
- * and their corresponding EP map registers.
- */
 struct ls_vhub_ep_pool {
     struct ls_vhub_ep *eps;
     volatile union ls_vhub_ep_map *map_table;
@@ -560,10 +425,6 @@ struct ls_vhub_ep_pool {
     u16 map_table_num;
 };
 
-/*
- * Control endpoint (EP0) state — used by both the vhub itself (common_ep0)
- * and each downstream device.
- */
 struct ls_vhub_ctrl_ep {
     struct ls_vhub_ep *out;
     struct ls_vhub_ep *in;
@@ -576,10 +437,6 @@ struct ls_vhub_ctrl_ep {
     bool expect_in : 1;
 };
 
-/*
- * Virtual USB device — one per downstream port. Each has its own EP0
- * and a set of allocated non-control endpoints from the pool.
- */
 struct ls_vhub_dev {
     struct usb_gadget_driver *driver;
     struct usb_gadget *gadget;  /* gadget struct with descriptors etc. */
@@ -595,10 +452,6 @@ struct ls_vhub_dev {
     u8 enabled;
 };
 
-/*
- * Downstream port — each port exposes one virtual device with
- * associated port status/change bits (USB hub port semantics).
- */
 struct ls_pcie_vhub_port {
     union {
         struct {
@@ -610,106 +463,47 @@ struct ls_pcie_vhub_port {
     struct ls_vhub_dev dev;
 };
 
-/* Endpoint command parameter block (passed to DEPCMD registers) */
 struct dep_command_param {
     u32 param2;
     u32 param1;
     u32 param0;
 };
 
-/*
- * Top-level vhub device — owns the DWC3 controller, event processing,
- * endpoint pool, and all downstream ports.
- */
 struct ls_vhub {
-    /* Platform & MMIO */
     struct platform_device *pdev;
     void __iomem *regs;
     int irq;
-
-    /* Event processing */
     struct event_buffer evt_buf;
     DECLARE_KFIFO(fifo, u32, 64);
-
-    /*
-     * Lock — protects all mutable state below. Held during event processing
-     * and all public API calls. Dropped temporarily when calling into gadget
-     * driver callbacks to avoid re-entrancy.
-     */
     spinlock_t lock;
-
-    /* Hardware parameters (cached from GHWPARAMS registers at init) */
     struct dwc3_hwparams hwparams;
-
-    /* Physical endpoint pool — 32 endpoints shared across all virtual devices */
     struct ls_vhub_ep_pool ep_pool;
-
-    /*
-     * Hub identity — the vhub itself is a USB hub device. It gets enumerated
-     * by the host and assigned an address just like any downstream device.
-     */
     u8 address;
     bool suspended;
-
-    /*
-     * Control endpoints for the hub device:
-     *
-     *   common_ep0  — shared address-0 EP0, used before SET_ADDRESS (handles
-     *                 all EP0 traffic to address 0, including the hub itself
-     *                 and newly-connected downstream devices).
-     *   ep0         — hub's own EP0, active after SET_ADDRESS. Handles
-     *                 hub-class requests (port status, feature, reset, etc.)
-     *                 and standard device requests.
-     */
     struct ls_vhub_ctrl_ep common_ep0;
     struct ls_vhub_ctrl_ep ep0;
-
-    /* Device currently occupying address 0 (NULL after SET_ADDRESS completes) */
     struct ls_vhub_dev *addr0_dev;
-
-    /* Downstream USB ports */
     u8 ports_num;
     struct ls_pcie_vhub_port *ports;
-
-    /*
-     * Hub interrupt endpoint — used to send Port Status Change notifications
-     * to the host. ep points to a physical endpoint from the pool; buf/buf_dma
-     * hold the status-change bitmap. req is pre-allocated so status updates
-     * can be submitted without dynamic allocation.
-     */
+    void *bounce;
+    dma_addr_t bounce_dma;
+    struct clk *clk;
+    struct dentry *debugfs_root;
+    struct debugfs_regset32 *regset;
     struct {
         struct ls_vhub_ep *ep;
         struct ls_vhub_req req;
         u8 *buf;
         dma_addr_t buf_dma;
         u16 buf_len;
+        bool notify_pending;
     } epn;
-
-    /* Shared DMA bounce buffer (512 bytes) for TRB alignment padding */
-    void *bounce;
-    dma_addr_t bounce_dma;
-
-    struct clk *clk;
-    struct dentry *debugfs_root;
-    struct debugfs_regset32 *regset;
 };
-
-/*
- * ============================================================================
- *  Inline Helpers
- * ============================================================================
- */
 
 static inline struct device *vhub_ep_dev(struct ls_vhub_ep *ep)
 {
     return ep->dev ? ep->dev->udev : &ep->vhub->pdev->dev;
 }
-
-/*
- * ============================================================================
- *  Debug
- * ============================================================================
- */
 
 extern int ls_vhub_debug;
 
@@ -770,13 +564,6 @@ static inline void ls_vhub_unlock(struct ls_vhub *vhub, unsigned long *flags)
     spin_unlock_irqrestore(&vhub->lock, *flags);
 }
 
-/*
- * Register I/O helpers.
- *
- * Note: offsets are passed as absolute DWC3 register addresses. The helpers
- * rebase them relative to DWC3_GLOBALS_REGS_START because the iomem base
- * is mapped at that offset (the XHCI region below it is not mapped).
- */
 static inline u32 vhub_readl(void __iomem *base, u32 offset)
 {
     return readl(base + offset - DWC3_GLOBALS_REGS_START);
