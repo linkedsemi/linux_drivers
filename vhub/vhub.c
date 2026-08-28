@@ -12,6 +12,7 @@
 #include <linux/usb/hcd.h>
 #include "vhub.h"
 #include "debugfs.h"
+#include "trace.h"
 
 static struct usb_device_descriptor device_desc = {
     .bLength = sizeof(device_desc),
@@ -106,11 +107,12 @@ static int dwc3_dep_command(struct ls_vhub *vhub, u8 phy_ep_idx, u32 *cmd,
 {
     u32 retries = 5000;
     u32 value = 0;
+    u32 cmd_val = *cmd;
 
     vhub_writel(vhub->regs, DWC3_DEPCMDPAR0(phy_ep_idx), param->param0);
     vhub_writel(vhub->regs, DWC3_DEPCMDPAR1(phy_ep_idx), param->param1);
     vhub_writel(vhub->regs, DWC3_DEPCMDPAR2(phy_ep_idx), param->param2);
-    vhub_writel(vhub->regs, DWC3_DEPCMD(phy_ep_idx), *cmd);
+    vhub_writel(vhub->regs, DWC3_DEPCMD(phy_ep_idx), cmd_val);
 
     do {
         value = vhub_readl(vhub->regs, DWC3_DEPCMD(phy_ep_idx));
@@ -133,6 +135,8 @@ static int dwc3_dep_command(struct ls_vhub *vhub, u8 phy_ep_idx, u32 *cmd,
         udelay(1);
     } while (--retries);
     *cmd = value;
+
+    trace_ls_vhub_dep_cmd(vhub, phy_ep_idx, cmd_val, param, value, retries ? 0 : -ETIMEDOUT);
 
     return retries ? 0 : -ETIMEDOUT;
 }
@@ -183,6 +187,7 @@ static int dwc3_ep_config(struct ls_vhub *vhub, u8 ep_number, const struct usb_e
                            DWC3_DEPCFG_EP_NUMBER(ep_number);
         cmd_param.param2 = 0;
     }
+
     ret = dwc3_dep_config(vhub, ep_number, &cmd_param);
     vhub_writel(vhub->regs, DWC3_DALEPENA, vhub_readl(vhub->regs, DWC3_DALEPENA) | (1 << ep_number));
 
@@ -592,6 +597,8 @@ static void ls_vhub_ep1_req_complete(struct usb_ep *ep, struct usb_request *req)
     unsigned long flags;
 
     vhub_dbg_ep(ep1, "ep1 req complete: status = %d, actual = %d\n", req->status, req->actual);
+    trace_ls_vhub_ep1_complete(vhub, req->status, req->actual,
+                               vhub->epn.notify_pending);
 
     if (!vhub->epn.notify_pending)
         return;
@@ -842,6 +849,21 @@ enum ls_vhub_port_action {
     LS_VHUB_PORT_DETACH,
 };
 
+static const char *ls_vhub_port_action_name(enum ls_vhub_port_action action)
+{
+    switch (action) {
+    case LS_VHUB_PORT_RESET_BEGIN:  return "RESET_BEGIN";
+    case LS_VHUB_PORT_RESET_DONE_HS: return "RESET_DONE_HS";
+    case LS_VHUB_PORT_ENABLE:       return "ENABLE";
+    case LS_VHUB_PORT_DISABLE:      return "DISABLE";
+    case LS_VHUB_PORT_SUSPEND:      return "SUSPEND";
+    case LS_VHUB_PORT_RESUME:       return "RESUME";
+    case LS_VHUB_PORT_ATTACH:       return "ATTACH";
+    case LS_VHUB_PORT_DETACH:       return "DETACH";
+    default:                        return "UNKNOWN";
+    }
+}
+
 static void ls_vhub_notify_update(struct ls_vhub *vhub)
 {
     struct ls_vhub_ep *ep = vhub->epn.ep;
@@ -855,6 +877,7 @@ static void ls_vhub_notify_update(struct ls_vhub *vhub)
 
     if (!list_empty(&req->node)) {
         vhub->epn.notify_pending = true;
+        trace_ls_vhub_notify_busy(vhub);
         vhub_dbg_vhub(vhub, "ep1 busy, keep pending\n");
         return;
     }
@@ -870,6 +893,7 @@ static void ls_vhub_notify_update(struct ls_vhub *vhub)
         return;
 
     vhub_dbg_vhub(vhub, "notify port change: bitmap = 0x%x\n", bitmap);
+    trace_ls_vhub_notify_update(vhub, bitmap);
 
     vhub->epn.buf[0] = bitmap;
     req->request.buf = vhub->epn.buf;
@@ -945,6 +969,10 @@ static void ls_vhub_port_set(struct ls_vhub *vhub, u8 port_idx,
         chg &= ~USB_PORT_STAT_C_ENABLE;
 
     p->portsc.change = chg;
+
+    trace_ls_vhub_port_set(vhub, port_idx,
+                           ls_vhub_port_action_name(action),
+                           p->portsc.status, p->portsc.change);
 
     if (chg) {
         /* notify host */
@@ -1091,12 +1119,6 @@ int ls_vhub_detach(struct ls_vhub *vhub, int port_idx)
 
 int ls_vhub_setup(struct ls_vhub *vhub, struct usb_ctrlrequest *ctrl)
 {
-    vhub_dbg_vhub(vhub, "%s: bRequestType %02x, bRequest %02x, wValue %04x, wIndex %04x, wLength %04x\n",
-                  __func__, ctrl->bRequestType, ctrl->bRequest,
-                  le16_to_cpu(ctrl->wValue), le16_to_cpu(ctrl->wIndex),
-                  le16_to_cpu(ctrl->wLength));
-
-    /* analyze setup buffer */
     switch (ctrl->bRequestType & USB_TYPE_MASK) {
     case USB_TYPE_STANDARD:
         return ls_vhub_std_req(vhub, ctrl);
@@ -1133,6 +1155,8 @@ static irqreturn_t ls_vhub_irq_thread(int irq, void *arg)
     ls_vhub_lock(vhub, &flags);
     while (kfifo_get(&vhub->fifo, &event)) {
         evt = (union evt_buf *)&event;
+        trace_ls_vhub_event(vhub, event);
+
         if (EVT_IS_DEPEVT(evt)) {
             dwc3_endpoint_event(vhub, evt);
         } else {
