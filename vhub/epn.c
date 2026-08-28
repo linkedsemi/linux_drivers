@@ -1,5 +1,6 @@
 #include <linux/dma-mapping.h>
 #include "vhub.h"
+#include "trace.h"
 
 static int ls_vhub_epn_xfer_complete(struct ls_vhub_ep *epn)
 {
@@ -19,6 +20,8 @@ static int ls_vhub_epn_xfer_complete(struct ls_vhub_ep *epn)
     remain = trb->size & DWC3_TRB_SIZE_MASK;
     req->request.actual = req->request.length - remain;
     req->request.status = 0;
+
+    trace_ls_vhub_epn_complete(epn, req, 0);
 
     vhub_dbg_ep(epn, "xfer complete: epn=%d actual=%d length=%d dir=%s\n",
                 epn->number, req->request.actual, req->request.length, req->dir ? "IN" : "OUT");
@@ -54,13 +57,10 @@ int ls_vhub_epn_handle(struct ls_vhub *vhub, const union evt_buf *evt)
 
     switch (evt_type) {
     case DEPEVT_XferComplete:
-        vhub_dbg_ep(ep, "handle: XferComplete\n");
         return ls_vhub_epn_xfer_complete(ep);
     case DEPEVT_XferNotReady:
-        vhub_dbg_ep(ep, "handle: XferNotReady\n");
         break;
     case DEPEVT_EPCmdCmplt:
-        vhub_dbg_ep(ep, "handle: EPCmdCmplt\n");
         break;
     default:
         break;
@@ -75,6 +75,8 @@ static int ls_vhub_epn_enable(struct usb_ep *ep, const struct usb_endpoint_descr
     struct ls_vhub *vhub = epn->vhub;
     unsigned long flags;
     int ret;
+
+    trace_ls_vhub_epn_enable(epn);
 
     ls_vhub_lock(vhub, &flags);
     /* enable ep */
@@ -95,6 +97,8 @@ static int ls_vhub_epn_disable(struct usb_ep *ep)
     struct ls_vhub_ep *epn = container_of(ep, struct ls_vhub_ep, endpoint);
     struct ls_vhub *vhub = epn->vhub;
     unsigned long flags;
+
+    trace_ls_vhub_epn_disable(epn);
 
     ls_vhub_lock(vhub, &flags);
 
@@ -168,6 +172,8 @@ int ls_vhub_epn_kick_transfer(struct ls_vhub_ep *epn)
     struct ls_vhub *vhub = epn->vhub;
     struct ls_vhub_req *req = next_request(&epn->req_list);
     int ret;
+
+    trace_ls_vhub_epn_kick(epn, req);
 
     u32 maxp = usb_endpoint_maxp(ep->desc);
     u32 rem = req->request.length % maxp;
@@ -244,6 +250,8 @@ static int ls_vhub_epn_queue(struct usb_ep *ep, struct usb_request *request, gfp
     unsigned long flags;
     int ret;
 
+    trace_ls_vhub_epn_queue(epn, req);
+
     ls_vhub_lock(vhub, &flags);
     ret = ls_vhub_epn_queue_req(epn, req);
     ls_vhub_unlock(vhub, &flags);
@@ -260,6 +268,8 @@ static int ls_vhub_epn_dequeue(struct usb_ep *ep, struct usb_request *request)
     unsigned long flags;
     bool active = false;
     int ret = -EINVAL;
+
+    trace_ls_vhub_epn_dequeue(epn, req);
 
     ls_vhub_lock(vhub, &flags);
     list_for_each_entry_safe(iter, tmp, &epn->req_list, node) {
@@ -295,6 +305,9 @@ static int ls_vhub_epn_set_halt(struct usb_ep *ep, int value)
     struct ls_vhub *vhub = epn->vhub;
     int ret;
     unsigned long flags;
+
+    trace_ls_vhub_epn_set_halt(epn, value);
+
     vhub_dbg_ep(epn, "set halt: value=%d\n", value);
 
     ls_vhub_lock(vhub, &flags);
@@ -309,6 +322,8 @@ static int ls_vhub_epn_set_wedge(struct usb_ep *ep)
     struct ls_vhub *vhub = epn->vhub;
     int ret;
     unsigned long flags;
+
+    trace_ls_vhub_epn_set_wedge(epn);
 
     vhub_dbg_ep(epn, "set wedge\n");
 

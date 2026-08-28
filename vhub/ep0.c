@@ -1,4 +1,5 @@
 #include <linux/dma-mapping.h>
+#include "trace.h"
 #include "vhub.h"
 
 #define DEPEVT_STATUS_CONTROL_DATA              1
@@ -63,6 +64,8 @@ int ls_vhub_ep0_stall_and_restart(struct ls_vhub_ep *ep)
     ls_vhub_ep_set_halt(ep, 1);
     /* switch setup state, prepare receive setup packet */
     ctrl_ep->state = EP0_SETUP_PHASE;
+
+    trace_ls_vhub_ep0_stall_and_restart(ep);
 
     return ls_vhub_ep0_out_start(ep);
 }
@@ -168,6 +171,8 @@ static int ls_vhub_ep0_setup(struct ls_vhub *vhub, const union evt_buf *evt)
     struct ls_vhub_ctrl_ep *ctrl_ep = ep0_ctrl(ep);
     struct usb_ctrlrequest *setup_packet = (struct usb_ctrlrequest *)ep->trb;
 
+    trace_ls_vhub_ep0_setup(vhub, ctrl_ep, setup_packet);
+
     if (ep->dev && !ep->dev->enabled) {
         goto out;
     }
@@ -177,6 +182,8 @@ static int ls_vhub_ep0_setup(struct ls_vhub *vhub, const union evt_buf *evt)
     ret = ls_vhub_ep0_dispatch_setup(vhub, ep, setup_packet);
 
 out:
+    trace_ls_vhub_ep0_setup_result(vhub, evt->depevt.phy_ep_num, ret);
+
     if (ret < 0) {
         /* stall ep0 */
         ls_vhub_ep0_stall_and_restart(ep);
@@ -208,9 +215,10 @@ static void ls_vhub_ep0_data_complete(struct ls_vhub *vhub, const union evt_buf 
     xfer_len = req->request.length - remain;
     req->request.actual += xfer_len;
 
+    trace_ls_vhub_ep0_data_complete(ep0_req, req, xfer_len, status);
+
     vhub_dbg_ep(ep0_req, "ep0 data complete: actual = %d\n", req->request.actual);
 
-    /* Short IN transfer: cancel queued requests and restart EP0 */
     if (req->dir && xfer_len < req->request.length) {
         if (!list_empty(&ep0_req->req_list))
             ls_vhub_ep_gadget_giveback(ep0_req, next_request(&ep0_req->req_list), -ECONNRESET);
@@ -240,7 +248,7 @@ static void ls_vhub_ep0_status(struct ls_vhub *vhub, const union evt_buf *evt)
     }
     /* prepare receive next setup packet */
     ls_vhub_ep0_out_start(ep0_out);
-
+    /* device have a new address, so we clear addr0_dev */
     if (ep0_out->common && vhub->addr0_dev && vhub->addr0_dev->address)
         vhub->addr0_dev = NULL;
 }
@@ -330,7 +338,6 @@ int ls_vhub_ep0_queue_req(struct ls_vhub_ep *ep0, struct ls_vhub_req *req)
     if (dev && dev->delayed_status) {
         dev->delayed_status = 0;
         usb_gadget_set_state(dev->gadget, USB_STATE_CONFIGURED);
-        vhub_dbg_dev(dev, "delayed_status complete state=%d\n", ctrl_ep->state);
         if (ctrl_ep->state == EP0_STATUS_PHASE) {
             ls_vhub_ep0_xfer_status(vhub, ep0 + !ctrl_ep->expect_in);
         }
@@ -487,4 +494,3 @@ int ls_vhub_ep0_init(struct ls_vhub *vhub, struct ls_vhub_dev *dev, struct ls_vh
 
     return 0;
 }
-
