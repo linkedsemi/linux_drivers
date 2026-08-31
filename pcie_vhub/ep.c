@@ -7,100 +7,36 @@
 #include "vhub.h"
 #include "ep.h"
 
-static void vhub_req_hex_dump(const char *epname, const char *tag,
-			      const void *buf, size_t len)
+static inline struct ls_pcie_vhub_req *next_request(struct list_head *list)
 {
-	const u8 *p = buf;
-	char line[160];
-	size_t row, i, n, pos;
-
-	if (!p || !len)
-		return;
-	if (len > 256)
-		len = 256;
-
-	for (row = 0; row < len; row += 16) {
-		n = len - row;
-		if (n > 16)
-			n = 16;
-		pos = scnprintf(line, sizeof(line), "%s %s %04zu:",
-				epname, tag, row);
-		for (i = 0; i < n; i++)
-			pos += scnprintf(line + pos, sizeof(line) - pos,
-					 " %02x", p[row + i]);
-		printk(KERN_INFO "%s\n", line);
-	}
+    return list_first_entry_or_null(list, struct ls_pcie_vhub_req, node);
 }
 
-/*
- * One bulk/interrupt transfer in flight per endpoint: shared bounce buffer and
- * ls_pcie_vusb ep_req FIFO must not overlap. Copy IN data and submit only when
- * this request is head of req_list; otherwise epn_queue only enqueues.
- */
-static int vhub_ep_submit_prepared(struct ls_pcie_vhub_req *vhub_req)
+static int vhub_epn_kick_transfer(struct ls_pcie_vhub_ep *epn)
 {
-	struct ls_pcie_vhub_ep *vhub_ep = vhub_req->vhub_ep;
-	struct usb_request *req = &vhub_req->req;
-	struct ls_pcie_vusb_ep_req *ep_req = &vhub_req->ep_req;
+    struct ls_pcie_vhub_req *vhub_req = next_request(&epn->req_list);
+    struct usb_request *req = &vhub_req->req;
+    struct ls_pcie_vusb_ep_req *ep_req = &vhub_req->ep_req;
 
-    if (req->length && req->buf) {
-        if (vhub_ep->dir) {
-            vhub_req_hex_dump(vhub_ep->ep.name, "udc in ep submit", req->buf, req->length);
-        }
-        else {
-            printk("udc out ep submit\n");
-        }
+    ep_req->addr = epn->dev->addr;
+    ep_req->ep = epn->ep.address;
+    ep_req->actual = 0;
+    ep_req->len = req->length;
+    ep_req->vusb = epn->vhub->dev.vusb;
+    ep_req->complete = ls_pcie_vhub_ep_req_complete;
+    ep_req->stall = 0;
+
+    if (req->length) {
+        if (epn->dir)
+            memcpy(epn->buf, req->buf, req->length);
+        ep_req->data = epn->buf;
+        ep_req->data_dma = epn->buf_dma;
+    } else {
+        ep_req->data = NULL;
+        ep_req->data_dma = 0;
     }
 
-	ep_req->addr = vhub_ep->dev->addr;
-	ep_req->ep = vhub_ep->ep.address;
-	ep_req->actual = 0;
-	ep_req->len = req->length;
-	ep_req->vusb = vhub_ep->vhub->dev.vusb;
-	ep_req->complete = ls_pcie_vhub_ep_req_complete;
-	ep_req->stall = 0;
-
-	/*
-	 * IN: copy gadget buffer into bounce buf here. For the 2nd/3rd URB this
-	 * runs from ls_pcie_vhub_ep_req_complete → vhub_ep_try_submit_next after
-	 * the previous DMA has finished; the first URB runs this on kick from
-	 * ls_pcie_vhub_epn_queue.
-	 */
-	if (req->length) {
-		if (vhub_ep->dir)
-			memcpy(vhub_ep->buf, req->buf, req->length);
-		ep_req->data = vhub_ep->buf;
-		ep_req->data_dma = vhub_ep->buf_dma;
-	} else {
-		ep_req->data = NULL;
-		ep_req->data_dma = 0;
-	}
-
-	return ls_pcie_vusb_req_submit(ep_req);
-}
-
-static void vhub_ep_try_submit_next(struct ls_pcie_vhub_ep *vhub_ep)
-{
-	struct ls_pcie_vhub_dev *dev = vhub_ep->dev;
-	struct ls_pcie_vhub_req *n;
-	int ret;
-
-	spin_lock(&dev->lock);
-	if (list_empty(&vhub_ep->req_list)) {
-		spin_unlock(&dev->lock);
-		return;
-	}
-	n = list_first_entry(&vhub_ep->req_list, struct ls_pcie_vhub_req, node);
-	spin_unlock(&dev->lock);
-
-	struct usb_request *req = &n->req;
-
-    printk("vhub_ep_try_submit_next = %d!!\n", req->length);
-
-	ret = vhub_ep_submit_prepared(n);
-	if (ret)
-		dev_err(dev->udev, "%s: submit next failed %d\n",
-			vhub_ep->ep.name, ret);
+    return ls_pcie_vusb_req_submit(ep_req);
 }
 
 int ls_pcie_vhub_ep_pool_init(struct ls_pcie_vhub *vhub, uint32_t pool_size)
@@ -157,10 +93,7 @@ struct ls_pcie_vhub_ep *ls_pcie_vhub_ep_alloc(struct ls_pcie_vhub_dev *dev, size
     ep->name_allocated = false;
     ep->halted = false;
     ep->wedged = false;
-    ep->ep_req.release = NULL;
     ep->ep_req.complete = NULL;
-    refcount_set(&ep->ep_req.refcnt, 1);
-    atomic_set(&ep->ep_req.cancelled, 0);
 
     if (buf_len) {
         ep->buf = dma_alloc_coherent(vhub->dev.dma_dev, buf_len, &ep->buf_dma,
@@ -226,13 +159,6 @@ void ls_pcie_vhub_ep_free(struct ls_pcie_vhub_ep *ep)
     spin_unlock(&vhub->ep_pool.lock);
 }
 
-static void req_release(struct ls_pcie_vusb_ep_req *ep_req)
-{
-    struct ls_pcie_vhub_req *vhub_req = container_of(ep_req, struct ls_pcie_vhub_req, ep_req);
-    printk("req_release!!\n");
-    kfree(vhub_req);
-}
-
 struct usb_request *ls_pcie_vhub_alloc_request(struct usb_ep *ep, gfp_t gfp_flags)
 {
     struct ls_pcie_vhub_req *req;
@@ -244,8 +170,7 @@ struct usb_request *ls_pcie_vhub_alloc_request(struct usb_ep *ep, gfp_t gfp_flag
 
     req->vhub_ep = vep;
     req->state = VHUB_REQ_IDLE;
-    req->ep_req.release = req_release;
-    refcount_set(&req->ep_req.refcnt, 1);
+    req->ep_req.vusb = vep->vhub->dev.vusb;
 
     return &req->req;
 }
@@ -253,8 +178,8 @@ struct usb_request *ls_pcie_vhub_alloc_request(struct usb_ep *ep, gfp_t gfp_flag
 void ls_pcie_vhub_free_request(struct usb_ep *ep, struct usb_request *req)
 {
     struct ls_pcie_vhub_req *vhub_req = container_of(req, struct ls_pcie_vhub_req, req);
+    kfree(vhub_req);
     printk("ls_pcie_vhub_free_request!!\n");
-    ls_pcie_vusb_req_release(&vhub_req->ep_req);
 }
 
 int ls_pcie_vhub_epn_disable(struct usb_ep *ep)
@@ -270,8 +195,9 @@ int ls_pcie_vhub_epn_disable(struct usb_ep *ep)
         vhub_req->state = VHUB_REQ_DISABLE;
         spin_unlock(&dev->lock);
 
-        /* cancel ep req */
-        ls_pcie_vusb_req_cancel(&vhub_req->ep_req);
+        if (ls_pcie_vusb_req_cancel(&vhub_req->ep_req) != 0) {
+            printk("ep req process!!\n");
+        }
         vhub_req->req.status = -ESHUTDOWN;
         usb_gadget_giveback_request(ep, &vhub_req->req);
         spin_lock(&dev->lock);
@@ -284,6 +210,21 @@ int ls_pcie_vhub_epn_disable(struct usb_ep *ep)
 
     return 0;
 }
+
+static int ls_pcie_vhub_ep_gadget_giveback(struct ls_pcie_vhub_ep *ep,struct ls_pcie_vhub_req *req, int status)
+{
+    list_del(&req->node);
+    req->req.status = status;
+
+    spin_unlock(&ep->dev->lock);
+
+    usb_gadget_giveback_request(&ep->ep, &req->req);
+
+    spin_lock(&ep->dev->lock);
+
+    return 0;
+}
+
 
 int ls_pcie_vhub_epn_enable(struct usb_ep *ep, const struct usb_endpoint_descriptor *desc)
 {
@@ -359,14 +300,12 @@ static int ls_pcie_vhub_epn_set_halt_and_wedge(struct usb_ep *ep, bool halt, boo
 static int ls_pcie_vhub_epn_set_halt(struct usb_ep *ep, int value)
 {
     printk("ls_pcie_vhub_epn_set_halt ep->address = %x!!\n", ep->address);
-    dump_stack();
     return ls_pcie_vhub_epn_set_halt_and_wedge(ep, !!value, false);
 }
 
 static int ls_pcie_vhub_epn_set_wedge(struct usb_ep *ep)
 {
     printk("ls_pcie_vhub_epn_set_wedge ep->address = %x!!\n", ep->address);
-    dump_stack();
     return ls_pcie_vhub_epn_set_halt_and_wedge(ep, true, true);
 }
 
@@ -375,36 +314,41 @@ int ls_pcie_vhub_ep_req_complete(struct ls_pcie_vusb_ep_req *req)
     struct ls_pcie_vhub_req *vhub_req = container_of(req, struct ls_pcie_vhub_req, ep_req);
     struct ls_pcie_vhub_ep *vhub_ep = vhub_req->vhub_ep;
     struct ls_pcie_vhub_dev *vhub_dev = vhub_ep->dev;
+    int ret = 0;
     bool do_giveback = false;
 
     spin_lock(&vhub_dev->lock);
     if (vhub_req->state == VHUB_REQ_BUSY) {
-        list_del(&vhub_req->node);
         vhub_req->state = VHUB_REQ_IDLE;
         do_giveback = true;
     }
-    spin_unlock(&vhub_dev->lock);
 
     if (!do_giveback) {
-        printk(KERN_DEBUG "%s: ep_req_complete skip (not BUSY) ep=0x%02x\n",
-               __func__, vhub_ep->ep.address);
+        printk("complete fail, vhub_req->state = %d\n", vhub_req->state);
+        spin_unlock(&vhub_dev->lock);
         return 0;
     }
 
-    printk(KERN_INFO "%s: %s ep=0x%02x %s len=%zu actual=%zu data=%p\n",
-           __func__, vhub_ep->ep.name, vhub_ep->ep.address,
-           vhub_ep->dir ? "IN" : "OUT", req->len, req->actual, req->data);
+    bool more_queued = !list_is_singular(&vhub_ep->req_list);
 
     vhub_req->req.actual = req->actual;
-    vhub_req->req.status = 0;
 
     if (!vhub_ep->dir && req->actual)
         memcpy(vhub_req->req.buf, req->data, req->actual);
 
-    usb_gadget_giveback_request(&vhub_ep->ep, &vhub_req->req);
+    ls_pcie_vhub_ep_gadget_giveback(vhub_ep, vhub_req, req->status);
 
-    vhub_ep_try_submit_next(vhub_ep);
-    return 0;
+    if (more_queued) {
+        vhub_req = next_request(&vhub_ep->req_list);
+        if (vhub_req) {
+            vhub_req->state = VHUB_REQ_BUSY;
+            ret = vhub_epn_kick_transfer(vhub_ep);
+        }
+    }
+
+    spin_unlock(&vhub_dev->lock);
+
+    return ret;
 }
 
 int ls_pcie_vhub_epn_queue(struct usb_ep *ep, struct usb_request *req, gfp_t gfp_flags)
@@ -412,52 +356,31 @@ int ls_pcie_vhub_epn_queue(struct usb_ep *ep, struct usb_request *req, gfp_t gfp
     struct ls_pcie_vhub_req *vhub_req = container_of(req, struct ls_pcie_vhub_req, req);
     struct ls_pcie_vhub_ep *vhub_ep = container_of(ep, struct ls_pcie_vhub_ep, ep);
     struct ls_pcie_vhub_dev *vhub_dev = vhub_ep->dev;
-    bool kick;
     int ret = 0;
 
-    printk("%s queue request: length = %d, ep = 0x%02x\n", ep->name, req->length, ep->address);
-
     spin_lock(&vhub_dev->lock);
-    if (vhub_dev->resetting) {
-        spin_unlock(&vhub_dev->lock);
-        return -ESHUTDOWN;
-    }
-    if (!vhub_ep->ep.desc || vhub_ep->dev->connected == false) {
-        spin_unlock(&vhub_dev->lock);
-        dev_dbg(vhub_dev->udev, "%s: can't queue to disabled endpoint\n", ep->name);
-        return -EINVAL;
-    }
+
     if (vhub_ep->halted) {
         spin_unlock(&vhub_dev->lock);
         return -EPIPE;
     }
-    if (req->length > vhub_ep->buf_len) {
+
+    list_add_tail(&vhub_req->node, &vhub_ep->req_list);
+    if (next_request(&vhub_ep->req_list) != vhub_req) {
+        vhub_req->state = VHUB_REQ_IDLE;
         spin_unlock(&vhub_dev->lock);
-        dev_err(vhub_dev->udev, "%s: request %u exceeds ep bounce buffer %zu\n",
-                ep->name, req->length, vhub_ep->buf_len);
-        return -EMSGSIZE;
+        return 0;
     }
 
-    kick = list_empty(&vhub_ep->req_list);
-    list_add_tail(&vhub_req->node, &vhub_ep->req_list);
     vhub_req->state = VHUB_REQ_BUSY;
-    spin_unlock(&vhub_dev->lock);
-
     req->status = -EINPROGRESS;
     req->actual = 0;
 
-    if (kick) {
-        ret = vhub_ep_submit_prepared(vhub_req);
-        if (ret) {
-            spin_lock(&vhub_dev->lock);
-            list_del(&vhub_req->node);
-            vhub_req->state = VHUB_REQ_IDLE;
-            spin_unlock(&vhub_dev->lock);
-            return ret;
-        }
-    }
+    ret = vhub_epn_kick_transfer(vhub_ep);
 
-    return 0;
+    spin_unlock(&vhub_dev->lock);
+
+    return ret;
 }
 
 int ls_pcie_vhub_epn_dequeue(struct usb_ep *ep, struct usb_request *req)
@@ -467,24 +390,20 @@ int ls_pcie_vhub_epn_dequeue(struct usb_ep *ep, struct usb_request *req)
     struct ls_pcie_vhub_req *dq_req = container_of(req, struct ls_pcie_vhub_req, req);
     struct ls_pcie_vhub_req *vhub_req, *tmp;
 
-    printk("%s dequeue request: ep = 0x%02x\n", ep->name, ep->address);
-
     spin_lock(&vhub_dev->lock);
     list_for_each_entry_safe(vhub_req, tmp, &vhub_ep->req_list, node) {
         if (vhub_req == dq_req) {
-            bool head = (vhub_req == list_first_entry(&vhub_ep->req_list,
-                        struct ls_pcie_vhub_req, node));
 
             list_del(&dq_req->node);
             dq_req->state = VHUB_REQ_DEQUEUE;
             spin_unlock(&vhub_dev->lock);
 
             ls_pcie_vusb_req_cancel(&dq_req->ep_req);
+            /* 等着队列处理完毕 */
+
             req->status = -ECONNRESET;
             usb_gadget_giveback_request(ep, req);
 
-            if (head)
-                vhub_ep_try_submit_next(vhub_ep);
             return 0;
         }
     }
@@ -499,7 +418,7 @@ static const struct usb_ep_ops ls_pcie_vhub_epn_ops = {
     .queue = ls_pcie_vhub_epn_queue,
     .dequeue = ls_pcie_vhub_epn_dequeue,
     .set_halt = ls_pcie_vhub_epn_set_halt,
-    .set_wedge = ls_pcie_vhub_epn_set_wedge, // 一旦 wedge 了，Host 的 CLEAR_FEATURE(ENDPOINT_HALT) 也清不掉。
+    .set_wedge = ls_pcie_vhub_epn_set_wedge,
     .alloc_request = ls_pcie_vhub_alloc_request,
     .free_request = ls_pcie_vhub_free_request,
 };
@@ -532,4 +451,3 @@ struct ls_pcie_vhub_ep *ls_pcie_vhub_epn_alloc(struct ls_pcie_vhub_dev *dev)
 
     return ep;
 }
-

@@ -53,27 +53,16 @@ struct ls_pcie_vhub_dev
 {
     struct usb_gadget_driver *driver;
     struct usb_gadget gadget;
-    /* usb device */
     struct device *udev;
     struct ls_pcie_vhub_ep *ep0;
-    struct list_head ep_allocated; /* ep0 + matched endpoints from pool */
+    struct list_head ep_allocated;
     struct ls_pcie_vhub *vhub;
-    /* device lock */
     spinlock_t lock;
-    /*
-     * USB device address used for vusb request routing:
-     * - LS_PCIE_VHUB_ADDR_DEFAULT (0): default address state
-     * - 1..127: assigned USB address
-     * - LS_PCIE_VHUB_ADDR_UNUSED: reserved sentinel, should not be routed
-     */
     uint8_t ep_count;
     uint8_t addr;
     uint8_t port_index;
-    /* pullup/link state visible to host */
     uint8_t connected : 1;
-    /* UDC lifecycle state (set after reset/start, cleared on stop) */
     uint8_t enabled : 1;
-    /* true while device reset is flushing endpoint requests */
     uint8_t resetting : 1;
 };
 
@@ -105,11 +94,7 @@ struct ls_pcie_vhub
         struct list_head free_list;
         spinlock_t lock;
     } ep_pool;
-    uint16_t status; // self_power, not support remote wakeup
-    /*
-     * Current downstream device handling default-address (addr 0) control flow.
-     * Valid only when device is connected and enabled.
-     */
+    uint16_t status;
     struct ls_pcie_vhub_dev *setup_dev;
 };
 
@@ -117,7 +102,6 @@ int ls_pcie_vhub_attach(struct ls_pcie_vhub *vhub, uint8_t port_idx);
 int ls_pcie_vhub_detach(struct ls_pcie_vhub *vhub, uint8_t port_idx);
 int ls_pcie_vhub_dev_init(struct ls_pcie_vhub *vhub, uint8_t port_idx);
 int ls_pcie_vhub_dev_deinit(struct ls_pcie_vhub *vhub, uint8_t port_idx);
-// dev
 int ls_pcie_vhub_dev_setup(struct ls_pcie_vhub_dev *dev, struct usb_ctrlrequest *ctrl);
 int ls_pcie_vhub_dev_reset(struct ls_pcie_vhub_dev *dev);
 
