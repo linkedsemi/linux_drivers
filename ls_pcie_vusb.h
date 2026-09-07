@@ -1,8 +1,6 @@
 #ifndef __LS_PCIE_VUSB_H__
 #define __LS_PCIE_VUSB_H__
 
-#include <linux/types.h>
-#include <linux/dma-mapping.h>
 #include <linux/list.h>
 
 struct ls_pcie_vusb_dev;
@@ -10,8 +8,8 @@ struct ls_pcie_vusb;
 
 struct ls_pcie_vusb_ops
 {
-    int (*set_address)(struct ls_pcie_vusb_dev *vusb_dev, uint8_t addr);
-    int (*setup_packet)(struct ls_pcie_vusb_dev *vusb_dev, uint8_t *setup, uint8_t addr);
+    int (*set_address)(struct ls_pcie_vusb_dev *vusb_dev, u8 addr);
+    int (*setup_packet)(struct ls_pcie_vusb_dev *vusb_dev, u8 *setup, u8 addr);
     int (*reset)(struct ls_pcie_vusb_dev *vusb_dev);
 };
 
@@ -19,7 +17,7 @@ struct ls_pcie_vusb_dev
 {
     struct ls_pcie_vusb_ops *ops;
     int port_idx;
-    uint8_t addr;
+    u8 addr;
     struct ls_pcie_vusb *vusb;
     void *dma_dev;
 };
@@ -28,12 +26,12 @@ struct ls_pcie_vusb_ep_req
 {
     void *data;
     dma_addr_t data_dma;
-    size_t len;
-    size_t actual;
+    u32 len;
+    u32 actual;
     struct ls_pcie_vusb *vusb;
-    uint8_t ep;
-    uint8_t addr;
-    uint8_t stall;
+    u8 ep;
+    u8 addr;
+    u8 stall;
     int status;
     struct list_head node;
     int (*complete)(struct ls_pcie_vusb_ep_req *req);

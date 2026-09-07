@@ -63,7 +63,6 @@ struct ls_pcie_vhub_dev
     uint8_t port_index;
     uint8_t connected : 1;
     uint8_t enabled : 1;
-    uint8_t resetting : 1;
 };
 
 struct ls_pcie_vhub_port

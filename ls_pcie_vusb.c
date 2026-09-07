@@ -439,6 +439,22 @@ struct ls_pcie_vusb_ep_ring
     uint8_t ccs;
 };
 
+struct ls_pcie_vusb_trb
+{
+    struct xhci_trb trb;
+    uint64_t deq_addr;
+    struct list_head node;
+};
+
+struct ls_pcie_vusb_td
+{
+    struct list_head trb_list;
+    u32 trb_count;
+    u32 total_len;
+    u32 xfer_len;
+    struct list_head node;
+};
+
 struct ls_pcie_vusb_ep_token
 {
     struct xhci_trb trb;
@@ -452,6 +468,8 @@ struct ls_pcie_vusb_ep
     enum xhci_ep_state state;
     struct list_head token_list;
     struct list_head ep_req;
+    struct ls_pcie_vusb_td *build_td;
+    struct list_head td_list;
 };
 
 struct ls_pcie_vusb_slot
@@ -901,7 +919,7 @@ static void ls_pcie_vusb_ep0_match(struct ls_pcie_vusb_slot *slot)
     while (!list_empty(&ep->ep_req))
     {
         struct ls_pcie_vusb_ep_req *req = list_first_entry(&ep->ep_req, struct ls_pcie_vusb_ep_req, node);
-        list_del(&req->node);
+        list_del_init(&req->node);
         spin_unlock(&slot->lock);
         /* control endpoint handle */
         ls_pcie_vusb_ctrl_ep_handle(slot, req);
@@ -924,8 +942,8 @@ static void ls_pcie_vusb_epn_match(struct ls_pcie_vusb_slot *slot, struct ls_pci
         struct ls_pcie_vusb_ep_req *req = list_first_entry(&ep->ep_req, struct ls_pcie_vusb_ep_req, node);
         struct ls_pcie_vusb_ep_token *token = list_first_entry(&ep->token_list, struct ls_pcie_vusb_ep_token, node);
         /* remove node */
-        list_del(&req->node);
-        list_del(&token->node);
+        list_del_init(&req->node);
+        list_del_init(&token->node);
         spin_unlock(&slot->lock);
 
         /* prepare for transfer */
@@ -962,18 +980,18 @@ static void ls_pcie_vusb_epn_match(struct ls_pcie_vusb_slot *slot, struct ls_pci
             break;
         }
 
-        if (req->ep & USB_DIR_IN)
-        {
-            ls_pcie_vusb_hex_dump("vusb IN req->data:", req->data, actual_len);
-            /* DMA write to host buffer */
-            dma_ret = ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)cpu_buf_addr, (phys_addr_t)req->data_dma, actual_len);
-        }
-        else
-        {
-            /* DMA read from host buffer */
-            dma_ret = ls_pcie_vusb_read_remote_mem(vusb, (phys_addr_t)cpu_buf_addr, (phys_addr_t)req->data_dma, actual_len);
-            if (!dma_ret && req->data && actual_len)
-                ls_pcie_vusb_hex_dump("vusb OUT req->data:", req->data, actual_len);
+        if (actual_len) {
+            if (req->ep & USB_DIR_IN)
+            {
+                ls_pcie_vusb_hex_dump("vusb IN req->data:", req->data, actual_len);
+                /* DMA write to host buffer */
+                dma_ret = ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)cpu_buf_addr, (phys_addr_t)req->data_dma, actual_len);
+            }
+            else
+            {
+                /* DMA read from host buffer */
+                dma_ret = ls_pcie_vusb_read_remote_mem(vusb, (phys_addr_t)cpu_buf_addr, (phys_addr_t)req->data_dma, actual_len);
+            }
         }
 
         /* transfer event trb prepare */
@@ -997,7 +1015,7 @@ static void ls_pcie_vusb_epn_match(struct ls_pcie_vusb_slot *slot, struct ls_pci
         if (!dma_ret)
             token->trb.field[2] |= cpu_buf_len - actual_len;
 
-        if (ioc || isp || dma_ret)
+        if (ioc || isp || dma_ret || !actual_len)
         {
             ls_pcie_vusb_post_event(vusb, &token->trb);
         }
@@ -1971,7 +1989,7 @@ static void ls_pcie_vusb_ep_clear_tokens(struct ls_pcie_vusb_slot *slot, int ep_
     while (!list_empty(&ep->token_list)) {
         struct ls_pcie_vusb_ep_token *token =
             list_first_entry(&ep->token_list, struct ls_pcie_vusb_ep_token, node);
-        list_del(&token->node);
+        list_del_init(&token->node);
         kfree(token);
     }
     spin_unlock(&slot->lock);

@@ -391,7 +391,6 @@ static int ls_pcie_vhub_std_req(struct ls_pcie_vhub *vhub, struct usb_ctrlreques
 
 static int ls_pcie_vhub_hub_status(struct ls_pcie_vhub *vhub)
 {
-    printk("ls_pcie_vhub_hub_status!!\n");
     return ls_pcie_vhub_ep0_submit(vhub, "\0\0\0\0", 4, false);
 }
 
