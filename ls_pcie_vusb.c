@@ -1,22 +1,14 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/platform_device.h>
-#include <linux/of.h>
-#include <linux/of_pci.h>
 #include <linux/of_platform.h>
 #include <linux/interrupt.h>
-#include <linux/ioport.h>
-#include <linux/kthread.h>
-#include <linux/delay.h>
-#include <linux/slab.h>
 #include <linux/kfifo.h>
-#include <linux/refcount.h>
-#include <linux/atomic.h>
-#include "pcie-ls.h"
-#include <linux/timer.h>
+#include <linux/mutex.h>
 #include <linux/device.h>
 #include <linux/usb/ch9.h>
 #include "ls_pcie_vusb.h"
+#include "pcie-ls.h"
 
 #define LS_PCEI_VUSB_CTRL_OFFSET           (0x200) // PCIe vusb control reg
 #define LS_PCOE_VUSB_XHCI_CAP_OFFSET       (0x0)   // Capability Reg
@@ -447,6 +439,22 @@ struct ls_pcie_vusb_ep_ring
     uint8_t ccs;
 };
 
+struct ls_pcie_vusb_trb
+{
+    struct xhci_trb trb;
+    uint64_t deq_addr;
+    struct list_head node;
+};
+
+struct ls_pcie_vusb_td
+{
+    struct list_head trb_list;
+    u32 trb_count;
+    u32 total_len;
+    u32 xfer_len;
+    struct list_head node;
+};
+
 struct ls_pcie_vusb_ep_token
 {
     struct xhci_trb trb;
@@ -460,11 +468,23 @@ struct ls_pcie_vusb_ep
     enum xhci_ep_state state;
     struct list_head token_list;
     struct list_head ep_req;
-    spinlock_t lock;
+    struct ls_pcie_vusb_td *build_td;
+    struct list_head td_list;
 };
 
 struct ls_pcie_vusb_slot
 {
+    struct ls_pcie_vusb_ep ep[31];
+    enum xhci_slot_state state;
+    struct ls_pcie_vusb *vusb;
+    spinlock_t lock;
+    struct work_struct work;
+    struct work_struct complete_work;
+    struct list_head complete_list;
+    struct ls_pcie_vusb_port *port;
+    uint8_t address;
+    int16_t id;
+
     struct
     {
         uint64_t cpu_ctx;
@@ -479,37 +499,11 @@ struct ls_pcie_vusb_slot
         dma_addr_t dma;
     } input;
 
-    /*
-     * USB device address for software routing (ls_pcie_vusb_slot_find):
-     * 0xff = slot unused (probe / after free_slot), 0 = default / post-reset
-     * or post-enable before Address Device, 1..127 = assigned (addr_pool).
-     */
-    uint8_t address;
-    struct ls_pcie_vusb_ep ep[31];
-    enum xhci_slot_state state;
-    struct ls_pcie_vusb *vusb;
-
     struct
     {
         struct xhci_trb trb;
         uint64_t ep_deq;
-    } setup;
-
-    struct
-    {
-        struct xhci_trb trb;
-        uint64_t ep_deq;
-    } data;
-
-    struct
-    {
-        struct xhci_trb trb;
-        uint64_t ep_deq;
-    } status;
-
-    struct work_struct work;
-    struct ls_pcie_vusb_port *port;
-    int16_t id;
+    } setup, data, status;
 };
 
 #define MAX_HC_SLOTS        256
@@ -537,17 +531,19 @@ struct ls_pcie_vusb
     struct ls_pcie *pcie;
     struct pci_epf *epf;
     void __iomem *base;
-    struct task_struct *thread;
+    int irq;
     struct list_head reg_list;
-    wait_queue_head_t wq;
     uint8_t is_run;
     DECLARE_KFIFO(fifo, struct ls_pcie_vusb_event, 64);
-    uint32_t cur_cmd;
+    uint32_t command;
+    uint32_t status;
     struct ls_pcie_vusb_port port[LS_PCIE_VUSB_PORT_NUM];
     struct ls_pcie_vusb_slot slot[8];
     struct xhci_dev_ctx_array *dcbaa;
     uint64_t cpu_dcbaa;
     uint8_t addr_pool[128];
+    struct workqueue_struct *setup_wq;
+    struct workqueue_struct *slot_wq;
 
     struct
     {
@@ -561,8 +557,8 @@ struct ls_pcie_vusb
         struct dma_chan *read;
         struct completion read_comp;
         struct completion write_comp;
-        struct spinlock write_lock;
-        struct spinlock read_lock;
+        struct mutex write_lock;
+        struct mutex read_lock;
     } dma_chan;
 
     struct
@@ -582,30 +578,16 @@ struct ls_pcie_vusb
         uint64_t seg_end;
         uint64_t deq_addr;
         uint64_t enq_addr;
+        uint32_t erdp_low;
         uint8_t pcs;
-        struct spinlock lock;
+        struct mutex lock;
     } event_ring;
 };
-
-static struct workqueue_struct *vusb_wq;
 
 static int ls_pcie_vusb_dev_attach(struct ls_pcie_vusb *vusb, uint8_t port);
 static int ls_pcie_vusb_dev_detach(struct ls_pcie_vusb *vusb, uint8_t port);
 static struct ls_pcie_vusb_slot *ls_pcie_vusb_slot_find(struct ls_pcie_vusb *vusb, uint8_t addr);
-
-static inline void vusb_ep_req_get(struct ls_pcie_vusb_ep_req *req)
-{
-    refcount_inc(&req->refcnt);
-}
-
-static inline void vusb_ep_req_put(struct ls_pcie_vusb_ep_req *req)
-{
-    if (refcount_dec_and_test(&req->refcnt)) {
-        void (*release)(struct ls_pcie_vusb_ep_req *req) = READ_ONCE(req->release);
-        if (release)
-            release(req);
-    }
-}
+static void ls_pcie_vusb_queue_complete(struct ls_pcie_vusb_slot *slot, struct ls_pcie_vusb_ep_req *req);
 
 int ls_pcie_vusb_connect_dev(struct ls_pcie_vusb_dev *dev)
 {
@@ -639,14 +621,16 @@ int ls_pcie_vusb_add_dev(struct ls_pcie_vusb_dev *dev, struct ls_pcie_vusb_ops *
     struct ls_pcie_vusb *vusb = dev->vusb;
 
     for (int i = 0; i < ARRAY_SIZE(vusb->port); i++) {
+        spin_lock(&vusb->port[i].lock);
         if (vusb->port[i].vdev == NULL) {
-            printk("ls_pcie_vusb_add_dev!!\n");
             vusb->port[i].vdev = dev;
             dev->ops = ops;
             dev->port_idx = i;
             dev->dma_dev = vusb->pcie->pci.dev;
+            spin_unlock(&vusb->port[i].lock);
             return 0;
         }
+        spin_unlock(&vusb->port[i].lock);
     }
 
     return -1;
@@ -661,11 +645,14 @@ int ls_pcie_vusb_delete_dev(struct ls_pcie_vusb_dev *dev)
         return -EINVAL;
 
     for (int i = 0; i < ARRAY_SIZE(vusb->port); i++) {
+        spin_lock(&vusb->port[i].lock);
         if (vusb->port[i].vdev == dev) {
             vusb->port[i].vdev = NULL;
             dev->ops = NULL;
+            spin_unlock(&vusb->port[i].lock);
             return 0;
         }
+        spin_unlock(&vusb->port[i].lock);
     }
 
     return -ENOENT;
@@ -686,7 +673,7 @@ static int ls_pcie_vusb_post_event(struct ls_pcie_vusb *vusb, struct xhci_trb *t
     struct xhci_trb *vtrb = vusb->event_ring.trb;
     uint64_t next_enq;
 
-    spin_lock(&vusb->event_ring.lock);
+    mutex_lock(&vusb->event_ring.lock);
 
     next_enq = vusb->event_ring.enq_addr + sizeof(struct xhci_trb);
     if (next_enq >= vusb->event_ring.seg_end) {
@@ -694,9 +681,8 @@ static int ls_pcie_vusb_post_event(struct ls_pcie_vusb *vusb, struct xhci_trb *t
     }
 
     if (next_enq == (vusb->event_ring.deq_addr & ~0xF)) {
-        printk("VUSB: Event Ring Full! Host is too slow.\n");
-        spin_unlock(&vusb->event_ring.lock);
-        return -ENOSPC; 
+        mutex_unlock(&vusb->event_ring.lock);
+        return -ENOSPC;
     }
 
     *vtrb = *trb;
@@ -706,17 +692,17 @@ static int ls_pcie_vusb_post_event(struct ls_pcie_vusb *vusb, struct xhci_trb *t
     ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)vusb->event_ring.enq_addr, 
                                  (phys_addr_t)vusb->event_ring.trb_dma, sizeof(*trb));
 
-    op->status |= USBSTS_EINT; 
+    vusb->status |= USBSTS_EINT;
+    op->status = vusb->status;
     rt->ir_set[0].iman |= IMAN_IP;
     rt->ir_set[0].erdp |= ERDP_EHB;
 
     vusb->event_ring.enq_addr = next_enq;
     if (vusb->event_ring.enq_addr == vusb->event_ring.entry.seg_addr) {
         vusb->event_ring.pcs ^= 1;
-        printk("VUSB: Event ring wrap around, PCS flipped to %d\n", vusb->event_ring.pcs);
     }
 
-    spin_unlock(&vusb->event_ring.lock);
+    mutex_unlock(&vusb->event_ring.lock);
 
     ls_pcie_vusb_raise_irq(vusb);
 
@@ -735,19 +721,19 @@ static inline uint8_t ep_addr_to_index(uint8_t ep_addr)
 }
 static inline int ls_pcie_vusb_read_remote_mem(struct ls_pcie_vusb *vusb, phys_addr_t remote, phys_addr_t data, size_t len)
 {
-    spin_lock(&vusb->dma_chan.read_lock);
-    int ret = ls_pcie_dma_read_write(vusb->dma_chan.read, data, remote, 
+    mutex_lock(&vusb->dma_chan.read_lock);
+    int ret = ls_pcie_dma_read_write(vusb->dma_chan.read, data, remote,
             len, NULL, NULL, &vusb->dma_chan.read_comp, true);
-    spin_unlock(&vusb->dma_chan.read_lock);
+    mutex_unlock(&vusb->dma_chan.read_lock);
     return ret;
 }
 
 static inline int ls_pcie_vusb_write_remote_mem(struct ls_pcie_vusb *vusb, phys_addr_t remote, phys_addr_t data, size_t len)
 {
-    spin_lock(&vusb->dma_chan.write_lock);
+    mutex_lock(&vusb->dma_chan.write_lock);
     int ret = ls_pcie_dma_read_write(vusb->dma_chan.write, remote,
             data, len, NULL, NULL, &vusb->dma_chan.write_comp, false);
-    spin_unlock(&vusb->dma_chan.write_lock);
+    mutex_unlock(&vusb->dma_chan.write_lock);
     return ret;
 }
 
@@ -766,74 +752,22 @@ static void ls_pcie_vusb_halt_ep_and_sync_ctx(struct ls_pcie_vusb_slot *slot, ui
                                   sizeof(struct xhci_device_ctx));
 }
 
-enum ls_vusb_ctrl_type
-{
-    LS_VUSB_CTRL_SETUP,
-    LS_VUSB_CTRL_RESET,
-    LS_VUSB_CTRL_EP_REQ_COMPLETE,
-    LS_VUSB_CTRL_EP_REQ_RELEASE,
-};
-
 struct ls_vusb_ctrl_msg
 {
     struct work_struct work;
-    enum ls_vusb_ctrl_type type;
-
-    union
-    {
-        struct
-        {
-            struct ls_pcie_vusb_dev *vdev;
-            uint8_t setup[8];
-            uint8_t addr;
-        } setup;
-
-        struct
-        {
-            struct ls_pcie_vusb_ep_req *ep_req;
-        } ep_req_complete;
-
-        struct
-        {
-            struct ls_pcie_vusb_ep_req *ep_req;
-        } ep_req_release;
-    };
+    struct ls_pcie_vusb_dev *vdev;
+    uint8_t setup[8];
+    uint8_t addr;
 };
 
-static void vusb_ctrl_work(struct work_struct *work)
+static void vusb_setup_work(struct work_struct *work)
 {
     struct ls_vusb_ctrl_msg *msg = container_of(work, struct ls_vusb_ctrl_msg, work);
-    struct ls_pcie_vusb_dev *vdev = NULL;
-    struct ls_pcie_vusb_ep_req *ep_req;
     int ret = 0;
-    switch (msg->type)
-    {
-    case LS_VUSB_CTRL_SETUP:
-        vdev = msg->setup.vdev;
-        if (vdev && vdev->ops && vdev->ops->setup_packet) {
-            ret = vdev->ops->setup_packet(
-                    vdev,
-                    msg->setup.setup,
-                    msg->setup.addr);
-        }
-        break;
-    case LS_VUSB_CTRL_RESET:
-        break;
-    case LS_VUSB_CTRL_EP_REQ_COMPLETE:
-        ep_req = msg->ep_req_complete.ep_req;
-        if (ep_req) {
-            if (ep_req->complete)
-                ep_req->complete(ep_req);
-            vusb_ep_req_put(ep_req);
-        }
-        break;
-    case LS_VUSB_CTRL_EP_REQ_RELEASE:
-        ep_req = msg->ep_req_release.ep_req;
-        if (ep_req) {
-            vusb_ep_req_put(ep_req);
-        }
-        break;
-    }
+
+    if (msg->vdev && msg->vdev->ops && msg->vdev->ops->setup_packet)
+        ret = msg->vdev->ops->setup_packet(msg->vdev, msg->setup, msg->addr);
+
     kfree(msg);
 }
 
@@ -841,47 +775,16 @@ static void vusb_submit_setup(struct ls_pcie_vusb_dev *vdev, uint8_t *setup, uin
 {
     struct ls_vusb_ctrl_msg *msg;
 
-    msg = kzalloc(sizeof(*msg), GFP_ATOMIC);
+    msg = kzalloc(sizeof(*msg), GFP_KERNEL);
     if (!msg)
         return;
 
-    msg->type = LS_VUSB_CTRL_SETUP;
-    msg->setup.vdev = vdev;
-    memcpy(msg->setup.setup, setup, 8);
-    msg->setup.addr = addr;
+    msg->vdev = vdev;
+    memcpy(msg->setup, setup, 8);
+    msg->addr = addr;
 
-    INIT_WORK(&msg->work, vusb_ctrl_work);
-    queue_work(vusb_wq, &msg->work);
-}
-
-static void vusb_submit_ep_req_complete(struct ls_pcie_vusb_ep_req *ep_req)
-{
-    struct ls_vusb_ctrl_msg *msg;
-
-    msg = kzalloc(sizeof(*msg), GFP_ATOMIC);
-    if (!msg)
-        return;
-
-    msg->type = LS_VUSB_CTRL_EP_REQ_COMPLETE;
-    msg->ep_req_complete.ep_req = ep_req;
-
-    INIT_WORK(&msg->work, vusb_ctrl_work);
-    queue_work(vusb_wq, &msg->work);
-}
-
-static void vusb_submit_ep_req_release(struct ls_pcie_vusb_ep_req *ep_req)
-{
-    struct ls_vusb_ctrl_msg *msg;
-
-    msg = kzalloc(sizeof(*msg), GFP_ATOMIC);
-    if (!msg)
-        return;
-
-    msg->type = LS_VUSB_CTRL_EP_REQ_RELEASE;
-    msg->ep_req_release.ep_req = ep_req;
-
-    INIT_WORK(&msg->work, vusb_ctrl_work);
-    queue_work(vusb_wq, &msg->work);
+    INIT_WORK(&msg->work, vusb_setup_work);
+    queue_work(vdev->vusb->setup_wq, &msg->work);
 }
 
 static int ls_pcie_vusb_ctrl_ep_handle(struct ls_pcie_vusb_slot *slot, struct ls_pcie_vusb_ep_req *ep_req)
@@ -976,7 +879,10 @@ static int ls_pcie_vusb_ctrl_ep_handle(struct ls_pcie_vusb_slot *slot, struct ls
         ls_pcie_vusb_post_event(vusb, &status_event);
     }
 
-    vusb_submit_ep_req_complete(ep_req);
+    ep_req->status = dma_ret ? -EPROTO : 0;
+
+    /* call upper layer from complete_work */
+    ls_pcie_vusb_queue_complete(slot, ep_req);
 
     return 0;
 }
@@ -1009,26 +915,25 @@ static void ls_pcie_vusb_ep0_match(struct ls_pcie_vusb_slot *slot)
 {
     struct ls_pcie_vusb_ep *ep = &slot->ep[0];
 
-    spin_lock(&ep->lock);
+    spin_lock(&slot->lock);
     while (!list_empty(&ep->ep_req))
     {
         struct ls_pcie_vusb_ep_req *req = list_first_entry(&ep->ep_req, struct ls_pcie_vusb_ep_req, node);
-        list_del(&req->node);
-        vusb_ep_req_get(req);
-        spin_unlock(&ep->lock);
+        list_del_init(&req->node);
+        spin_unlock(&slot->lock);
         /* control endpoint handle */
         ls_pcie_vusb_ctrl_ep_handle(slot, req);
-        spin_lock(&ep->lock);
+        spin_lock(&slot->lock);
     }
-    spin_unlock(&ep->lock);
+    spin_unlock(&slot->lock);
 }
 
 static void ls_pcie_vusb_epn_match(struct ls_pcie_vusb_slot *slot, struct ls_pcie_vusb_ep *ep)
 {
-    spin_lock(&ep->lock);
+    spin_lock(&slot->lock);
     if (list_empty(&ep->ep_req) || list_empty(&ep->token_list))
     {
-        spin_unlock(&ep->lock);
+        spin_unlock(&slot->lock);
         return;
     }
 
@@ -1037,10 +942,9 @@ static void ls_pcie_vusb_epn_match(struct ls_pcie_vusb_slot *slot, struct ls_pci
         struct ls_pcie_vusb_ep_req *req = list_first_entry(&ep->ep_req, struct ls_pcie_vusb_ep_req, node);
         struct ls_pcie_vusb_ep_token *token = list_first_entry(&ep->token_list, struct ls_pcie_vusb_ep_token, node);
         /* remove node */
-        vusb_ep_req_get(req);
-        list_del(&req->node);
-        list_del(&token->node);
-        spin_unlock(&ep->lock);
+        list_del_init(&req->node);
+        list_del_init(&token->node);
+        spin_unlock(&slot->lock);
 
         /* prepare for transfer */
         uint8_t ep_index = ep_addr_to_index(req->ep);
@@ -1067,23 +971,27 @@ static void ls_pcie_vusb_epn_match(struct ls_pcie_vusb_slot *slot, struct ls_pci
             kfree(token);
 
             req->actual = 0;
-            vusb_submit_ep_req_complete(req);
-            spin_lock(&ep->lock);
+            req->status = 0;
+
+            /* call upper layer from complete_work */
+            ls_pcie_vusb_queue_complete(slot, req);
+
+            spin_lock(&slot->lock);
             break;
         }
 
-        if (req->ep & USB_DIR_IN)
-        {
-            ls_pcie_vusb_hex_dump("vusb IN req->data:", req->data, actual_len);
-            /* DMA write to host buffer */
-            dma_ret = ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)cpu_buf_addr, (phys_addr_t)req->data_dma, actual_len);
-        }
-        else
-        {
-            /* DMA read from host buffer */
-            dma_ret = ls_pcie_vusb_read_remote_mem(vusb, (phys_addr_t)cpu_buf_addr, (phys_addr_t)req->data_dma, actual_len);
-            if (!dma_ret && req->data && actual_len)
-                ls_pcie_vusb_hex_dump("vusb OUT req->data:", req->data, actual_len);
+        if (actual_len) {
+            if (req->ep & USB_DIR_IN)
+            {
+                ls_pcie_vusb_hex_dump("vusb IN req->data:", req->data, actual_len);
+                /* DMA write to host buffer */
+                dma_ret = ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)cpu_buf_addr, (phys_addr_t)req->data_dma, actual_len);
+            }
+            else
+            {
+                /* DMA read from host buffer */
+                dma_ret = ls_pcie_vusb_read_remote_mem(vusb, (phys_addr_t)cpu_buf_addr, (phys_addr_t)req->data_dma, actual_len);
+            }
         }
 
         /* transfer event trb prepare */
@@ -1107,25 +1015,55 @@ static void ls_pcie_vusb_epn_match(struct ls_pcie_vusb_slot *slot, struct ls_pci
         if (!dma_ret)
             token->trb.field[2] |= cpu_buf_len - actual_len;
 
-        printk("token->trb.field[2] = 0x%x\n", token->trb.field[2]);
-
-        if (ioc || isp || dma_ret)
+        if (ioc || isp || dma_ret || !actual_len)
         {
             ls_pcie_vusb_post_event(vusb, &token->trb);
         }
         /* free token */
         kfree(token);
 
-        vusb_submit_ep_req_complete(req);
+        req->status = dma_ret ? -EPROTO : 0;
 
-        spin_lock(&ep->lock);
+        /* call upper layer from complete_work */
+        ls_pcie_vusb_queue_complete(slot, req);
+
+        spin_lock(&slot->lock);
     }
-    spin_unlock(&ep->lock);
+    spin_unlock(&slot->lock);
+}
+
+static void ls_pcie_vusb_complete_work(struct work_struct *work)
+{
+    struct ls_pcie_vusb_slot *slot = container_of(work, struct ls_pcie_vusb_slot, complete_work);
+    struct ls_pcie_vusb_ep_req *req, *tmp;
+    LIST_HEAD(pending);
+
+    spin_lock(&slot->lock);
+    list_splice_init(&slot->complete_list, &pending);
+    spin_unlock(&slot->lock);
+
+    list_for_each_entry_safe(req, tmp, &pending, node) {
+        list_del_init(&req->node);
+        if (req->complete)
+            req->complete(req);
+    }
+}
+
+static void ls_pcie_vusb_queue_complete(struct ls_pcie_vusb_slot *slot, struct ls_pcie_vusb_ep_req *req)
+{
+    spin_lock(&slot->lock);
+    list_add_tail(&req->node, &slot->complete_list);
+    spin_unlock(&slot->lock);
+
+    queue_work(slot->vusb->slot_wq, &slot->complete_work);
 }
 
 static void ls_pcie_vusb_slot_work(struct work_struct *work)
 {
     struct ls_pcie_vusb_slot *slot = container_of(work, struct ls_pcie_vusb_slot, work);
+
+    if (slot->state == SLOT_STATE_DISABLE)
+        return;
 
     ls_pcie_vusb_ep0_match(slot);
     for (int i = 1; i < 31; i++)
@@ -1139,23 +1077,18 @@ static void ls_pcie_vusb_slot_work(struct work_struct *work)
 
 static struct ls_pcie_vusb_slot *ls_pcie_vusb_slot_find(struct ls_pcie_vusb *vusb, uint8_t addr)
 {
-    /* 0xff is reserved for unused slots; never route transfers as that address. */
     if (addr == 0xff)
         return NULL;
 
     for (int i = 1; i < ARRAY_SIZE(vusb->slot); i++) {
-        if (vusb->slot[i].address == addr)
+        if (vusb->slot[i].vusb == vusb &&
+            vusb->slot[i].state != SLOT_STATE_DISABLE &&
+            vusb->slot[i].address == addr)
             return &vusb->slot[i];
     }
+
     return NULL;
 }
-
-int ls_pcie_vusb_req_release(struct ls_pcie_vusb_ep_req *req)
-{
-    vusb_submit_ep_req_release(req);
-    return 0;
-}
-EXPORT_SYMBOL(ls_pcie_vusb_req_release);
 
 int ls_pcie_vusb_req_cancel(struct ls_pcie_vusb_ep_req *req)
 {
@@ -1172,31 +1105,37 @@ int ls_pcie_vusb_req_cancel(struct ls_pcie_vusb_ep_req *req)
     ep = &slot->ep[ep_index];
     struct ls_pcie_vusb_ep_req *iter, *tmp;
 
-    spin_lock(&ep->lock);
-    list_for_each_entry_safe(iter, tmp, &ep->ep_req, node)
-    {
-        if (iter == req)
-        {
-            /* remove ep req */
-            list_del(&req->node);
-            spin_unlock(&ep->lock);
-            /*
-             * Hold one in-flight ref for async complete work.
-             * Owner ref is managed by alloc/free_request path.
-             */
-            vusb_ep_req_get(req);
-            atomic_set(&req->cancelled, 1);
-            req->actual = 0;
-            vusb_submit_ep_req_complete(req);
+    spin_lock(&slot->lock);
+    list_for_each_entry_safe(iter, tmp, &ep->ep_req, node) {
+        if (iter == req) {
+            list_del_init(&req->node);
+            req->status = 0;
+            spin_unlock(&slot->lock);
             return 0;
         }
     }
-    spin_unlock(&ep->lock);
+    spin_unlock(&slot->lock);
 
-    atomic_set(&req->cancelled, 1);
-    return 0;
+    return -ENOENT;
 }
 EXPORT_SYMBOL(ls_pcie_vusb_req_cancel);
+
+void ls_pcie_vusb_req_flush(struct ls_pcie_vusb_ep_req *req)
+{
+    struct ls_pcie_vusb_slot *slot;
+
+    if (!req || !req->vusb)
+        return;
+
+    slot = ls_pcie_vusb_slot_find(req->vusb, req->addr);
+    if (!slot)
+        return;
+
+    /* wait work complete */
+    flush_work(&slot->work);
+    flush_work(&slot->complete_work);
+}
+EXPORT_SYMBOL(ls_pcie_vusb_req_flush);
 
 int ls_pcie_vusb_req_submit(struct ls_pcie_vusb_ep_req *req)
 {
@@ -1207,17 +1146,28 @@ int ls_pcie_vusb_req_submit(struct ls_pcie_vusb_ep_req *req)
     if (!slot)
         return -EINVAL;
 
+    if (req->status == -EINPROGRESS)
+        return -EBUSY;
+
     ep_index = ep_addr_to_index(req->ep);
     if (ep_index >= ARRAY_SIZE(slot->ep))
         return -EINVAL;
     ep = &slot->ep[ep_index];
-    printk("slot id = %d, ep: %d, submit req\n", slot->id, ep_index);
-    atomic_set(&req->cancelled, 0);
-    spin_lock(&ep->lock);
-    list_add_tail(&req->node, &ep->ep_req);
-    spin_unlock(&ep->lock);
 
-    schedule_work(&slot->work);
+    req->status = -EINPROGRESS;
+    spin_lock(&slot->lock);
+
+    /* check slot state */
+    if (slot->state == SLOT_STATE_DISABLE) {
+        spin_unlock(&slot->lock);
+        req->status = 0;
+        return -ESHUTDOWN;
+    }
+
+    list_add_tail(&req->node, &ep->ep_req);
+    spin_unlock(&slot->lock);
+
+    queue_work(slot->vusb->slot_wq, &slot->work);
 
     return 0;
 }
@@ -1293,6 +1243,7 @@ static int pcie_vusb_op_reg_init(void __iomem *base)
     reg->status = USBSTS_HCH;
     reg->config_reg = 0;
     reg->dcbaa_ptr = 0;
+    reg->port[0].portsc = PLS_RX_DETECT << PORTSC_PLS_SHIFT | PORTSC_PP;
 
     return 0;
 }
@@ -1333,36 +1284,40 @@ static struct pcie_vusb_reg_info cap_reg = {
 
 static int pcie_vusb_reset(struct ls_pcie_vusb *vusb, struct xhci_op_regs *regs)
 {
-    /*
-        所有操作寄存器（Operational Registers）**都会被复位，包括：
-        端口寄存器（Port Registers）
-        端口状态机（Port State Machines）
-        它们都会回到 初始值
-    */
-    printk("pcie_vusb_reset\n");
+    struct xhci_runtime_regs *rt = vusb->base + LS_PCOE_VUSB_XHCI_RT_OFFSET + LS_PCIE_VUSB_CPU_WR_OFFSET;
 
     vusb->is_run = 0;
-    vusb->cur_cmd = 0;
-    
+    vusb->command = 0;
+    vusb->status = USBSTS_HCH;
+
     vusb->crcr.addr = 0;
     vusb->crcr.deq_addr = 0;
     vusb->crcr.ccs = 1;
 
-    spin_lock(&vusb->event_ring.lock);
+    mutex_lock(&vusb->event_ring.lock);
     vusb->event_ring.enq_addr = 0;
     vusb->event_ring.deq_addr = 0;
     vusb->event_ring.seg_end = 0;
     vusb->event_ring.pcs = 1;
-    spin_unlock(&vusb->event_ring.lock);
+    mutex_unlock(&vusb->event_ring.lock);
 
     regs->status = USBSTS_HCH;
     regs->dcbaa_ptr = 0;
     regs->config_reg = 0;
     regs->dev_notification = 0;
     regs->cmd_ring = 0;
-    regs->command = 0; // clear command reg, wakeup xhci host driver
-
     regs->port[0].portsc = PLS_RX_DETECT << PORTSC_PLS_SHIFT | PORTSC_PP;
+
+    /* reset runtime registers */
+    rt->micro_frame = 0;
+    rt->ir_set[0].iman = 0;
+    rt->ir_set[0].imod = 0;
+    rt->ir_set[0].erstsz = 0;
+    rt->ir_set[0].erstba = 0;
+    rt->ir_set[0].erdp = 0;
+
+    /* clear command reg, wakeup xhci host driver */
+    regs->command = 0;
 
     return 0;
 }
@@ -1371,7 +1326,8 @@ static int pcie_vusb_run(struct ls_pcie_vusb *vusb, struct xhci_op_regs *regs)
 {
     printk("pcie_vusb_run\n");
     /* update reg */
-    regs->status &= ~USBSTS_HCH;
+    vusb->status &= ~USBSTS_HCH;
+    regs->status = vusb->status;
     vusb->is_run = 1;
 
     return 0;
@@ -1382,7 +1338,8 @@ static int pcie_vusb_stop(struct ls_pcie_vusb *vusb, struct xhci_op_regs *regs)
     printk("pcie_vusb_stop\n");
     /* 应该要通知上层 gadget 驱动, host disconnect 掉你了 */
     vusb->is_run = 0;
-    regs->status |= USBSTS_HCH;
+    vusb->status |= USBSTS_HCH;
+    regs->status = vusb->status;
     return 0;
 }
 
@@ -1390,11 +1347,11 @@ static int op_cmd_reg_handle(struct pcie_vusb_reg_info *reg_info, uint32_t data)
 {
     struct xhci_op_regs *regs = reg_info->base;
     struct ls_pcie_vusb *vusb = reg_info->vusb;
-    uint32_t old_cmd = vusb->cur_cmd;
+    uint32_t old_cmd = vusb->command;
 
     if (data & USBCMD_HCRST) {
         pcie_vusb_reset(reg_info->vusb, regs);
-        vusb->cur_cmd = 0;
+        vusb->command = 0;
         return 0;
     }
 
@@ -1404,7 +1361,8 @@ static int op_cmd_reg_handle(struct pcie_vusb_reg_info *reg_info, uint32_t data)
         pcie_vusb_stop(vusb, regs);
     }
 
-    vusb->cur_cmd = data & (USBCMD_RS | USBCMD_INTE | USBCMD_HSEE | USBCMD_EWE);
+    vusb->command = data & (USBCMD_RS | USBCMD_INTE | USBCMD_HSEE | USBCMD_EWE);
+    regs->command &= ~(USBCMD_CSS | USBCMD_CRS | USBCMD_LHCRST);
 
     return 0;
 }
@@ -1420,31 +1378,29 @@ static int op_reg_write(struct pcie_vusb_reg_info *reg_info, uint32_t reg, uint3
         op_cmd_reg_handle(reg_info, data);
         break;
     case 0x84:
-        /* update reg value */
-        regs->status &= ~(data & (USBSTS_HSE | USBSTS_EINT | USBSTS_PCD | USBSTS_SRE));
+        vusb->status &= ~(data & (USBSTS_HSE | USBSTS_EINT | USBSTS_PCD | USBSTS_SRE));
+        regs->status = vusb->status;
         break;
     case 0x88:
-        printk("pagesize %d\n", data);
         break;
     case 0x94:
-        printk("dnctrl %d\n", data);
         break;
     case 0x98:
         break;
     case 0x9c:
-        vusb->crcr.addr = regs->cmd_ring & ~BIT(0);
+        vusb->crcr.ccs = regs->cmd_ring & 0x1;
+        vusb->crcr.addr = regs->cmd_ring & ~0x3fULL;
         vusb->crcr.deq_addr = vusb->crcr.addr;
-        printk("vusb->crcr.addr %llx, cmd_ring reg %llx\n", vusb->crcr.addr, regs->cmd_ring);
+        regs->cmd_ring &= ~0xfULL;
         break;
     case 0xb0:
         break;
     case 0xb4:
-        vusb->cpu_dcbaa = regs->dcbaa_ptr;
+        vusb->cpu_dcbaa = regs->dcbaa_ptr & ~0x3fULL;
         /* config atu */
         printk("dcbaap %llx, reg %llx\n", (uint64_t)vusb->cpu_dcbaa, regs->dcbaa_ptr);
         break;
     case 0xb8:
-        printk("config %d\n", regs->config_reg);
         break;
     }
     return 0;
@@ -1467,22 +1423,29 @@ static int ls_pcie_vusb_port_reset(struct pcie_vusb_reg_info *reg_info, uint8_t 
 {
     struct xhci_op_regs *regs = reg_info->base;
     struct ls_pcie_vusb *vusb = reg_info->vusb;
-    unsigned long flags;
     uint32_t portsc;
 
     if (vusb->port[port_idx].vdev && vusb->port[port_idx].vdev->ops->reset)
         vusb->port[port_idx].vdev->ops->reset(vusb->port[port_idx].vdev);
 
-    spin_lock_irqsave(&vusb->port[port_idx].lock, flags);
+    spin_lock(&vusb->port[port_idx].lock);
     portsc = vusb->port[port_idx].portsc;
+    /* update reg */
     portsc &= ~(PORTSC_PLS_MASK << PORTSC_PLS_SHIFT);
     portsc |= PLS_U0 << PORTSC_PLS_SHIFT;
     portsc |= PORTSC_PED;
+    portsc |= PORTSC_SPEED_HIGH;
     portsc &= ~PORTSC_PR;
-    portsc |= PORTSC_PRC;
+
+    if (!(portsc & PORTSC_PRC)) {
+        portsc |= PORTSC_PRC;
+        vusb->status |= USBSTS_PCD;
+        regs->status = vusb->status;
+    }
+
     vusb->port[port_idx].portsc = portsc;
     regs->port[port_idx].portsc = portsc;
-    spin_unlock_irqrestore(&vusb->port[port_idx].lock, flags);
+    spin_unlock(&vusb->port[port_idx].lock);
 
     /* post event */
     {
@@ -1503,19 +1466,22 @@ static int port_reg_write(struct pcie_vusb_reg_info *reg_info, uint32_t reg, uin
     struct xhci_op_regs *regs = reg_info->base;
     struct ls_pcie_vusb *vusb = reg_info->vusb;
     uint8_t port_idx;
-    unsigned long flags;
     uint32_t portsc;
-    uint32_t w1c_mask = PORTSC_CSC | PORTSC_PEC | PORTSC_WRC |
-                        PORTSC_OCC | PORTSC_PRC | PORTSC_PLC |
-                        PORTSC_CEC | PORTSC_CAS;
-    uint32_t rw_mask = PORTSC_PP | PORTSC_WCE | PORTSC_WDE | PORTSC_WOE;
+    uint32_t w1c_mask = PORTSC_PED | PORTSC_CSC | PORTSC_PEC | PORTSC_WRC |
+                        PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC;
+    uint32_t rw_mask = PORTSC_PP | (PORTSC_PIC_MASK << PORTSC_PIC_SHIFT) |
+                       PORTSC_WCE | PORTSC_WDE | PORTSC_WOE;
 
     switch (reg)
     {
     case 0x180:
         port_idx = 0;
-        spin_lock_irqsave(&vusb->port[port_idx].lock, flags);
+        spin_lock(&vusb->port[port_idx].lock);
         portsc = vusb->port[port_idx].portsc;
+
+        /* PED is RW1CS: a 1->0 transition sets PEC. */
+        if ((data & PORTSC_PED) && (portsc & PORTSC_PED))
+            portsc |= PORTSC_PEC;
 
         /* W1C bits */
         portsc &= ~(data & w1c_mask);
@@ -1531,8 +1497,9 @@ static int port_reg_write(struct pcie_vusb_reg_info *reg_info, uint32_t reg, uin
         }
 
         vusb->port[port_idx].portsc = portsc;
+        /* update reg value */
         regs->port[port_idx].portsc = portsc;
-        spin_unlock_irqrestore(&vusb->port[port_idx].lock, flags);
+        spin_unlock(&vusb->port[port_idx].lock);
 
         /* PR triggers reset handling */
         if (data & PORTSC_PR)
@@ -1584,17 +1551,23 @@ static int rt_reg_write(struct pcie_vusb_reg_info *reg_info, uint32_t reg, uint3
         ls_pcie_vusb_read_remote_mem(vusb, regs->ir_set[0].erstba, (phys_addr_t)vusb->event_ring.trb_dma, sizeof(struct erst_entry));
         vusb->event_ring.entry = *(struct erst_entry *)vusb->event_ring.trb;
         vusb->event_ring.seg_end = vusb->event_ring.entry.seg_addr + vusb->event_ring.entry.seg_size * sizeof(struct xhci_trb);
-        printk("vusb->erst_et.seg_addr = 0x%llx, vusb->erst_et.seg_size = 0x%x\n", vusb->event_ring.entry.seg_addr, vusb->event_ring.entry.seg_size);
         break;
     case 0x1d8:
-        /* EHB - RW1C */
+        vusb->event_ring.erdp_low = data;
         break;
     case 0x1dc:
-        vusb->event_ring.deq_addr = regs->ir_set[0].erdp & ~ERDP_EHB;
-        if (vusb->event_ring.enq_addr == 0) {
-            vusb->event_ring.enq_addr = regs->ir_set[0].erdp;
-        }
+    {
+        uint64_t erdp = ((uint64_t)data << 32) | vusb->event_ring.erdp_low;
+        if (vusb->event_ring.erdp_low & ERDP_EHB)
+            erdp &= ~(uint64_t)ERDP_EHB;
+
+        regs->ir_set[0].erdp = erdp;
+        vusb->event_ring.deq_addr = erdp & ~0xfULL;
+
+        if (vusb->event_ring.enq_addr == 0)
+            vusb->event_ring.enq_addr = vusb->event_ring.deq_addr;
         break;
+    }
     }
 
     return 0;
@@ -1643,8 +1616,6 @@ static int ls_pcie_vusb_free_slot(struct ls_pcie_vusb *vusb, int slot_id)
     return 0;
 }
 
-static int ls_pcie_vusb_post_event(struct ls_pcie_vusb *vusb, struct xhci_trb *trb);
-
 struct ls_pcie_cmd_handler
 {
     enum xhci_trb_type type;
@@ -1654,18 +1625,16 @@ struct ls_pcie_cmd_handler
 static int enable_slot_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
 {
     int slot_idx = ls_pcie_vusb_alloc_slot(vusb);
-    struct xhci_trb event_trb;
-
-    printk("enable slot(%d)\n", slot_idx);
-
-    vusb->slot[slot_idx].state = SLOT_STATE_ENABLE;
+    struct xhci_trb event_trb = {0};
 
     event_trb.field[0] = vusb->crcr.deq_addr;
     event_trb.field[1] = 0;
+
     if (slot_idx < 0) {
         event_trb.field[2] = COMP_CODE(COMP_NO_SLOTS_AVAILABLE_ERROR);
         event_trb.field[3] = XHCI_TRB_TYPE(TRB_COMPLETION);
     } else {
+        vusb->slot[slot_idx].state = SLOT_STATE_ENABLE;
         event_trb.field[2] = COMP_CODE(COMP_SUCCESS);
         event_trb.field[3] = XHCI_SLOT(slot_idx) | XHCI_TRB_TYPE(TRB_COMPLETION);
     }
@@ -1676,52 +1645,71 @@ static int enable_slot_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
 }
 
 static void ls_pcie_vusb_addr_free(struct ls_pcie_vusb *vusb, uint8_t addr);
+static void ls_pcie_vusb_flush_slot(struct ls_pcie_vusb_slot *slot, int status);
 
 static int disable_slot_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
 {
-    /* A typical use would be to free a Device Slot when a USB device is disconnected. */
-
-    /*
-        • Disable the Doorbell register for the slot
-        • Free any bandwidth allocated to the periodic endpoints of the device
-        • Terminate any slot related USB activity (e.g. packet transfers)
-        • Free any internal resources associated with the slot
-        • Internally flag the slot as “available” for subsequent reassignment by an Enable Slot
-            Command. i.e. the Device Context Base Address Array entry for the slot is no longer
-            considered valid by the xHC and software can free the Device Context, Transfer Ring,
-            Stream Context Array, etc. data structures associated with the slot.
-    */
     int slot_id = XHCI_SLOT_GET(trb->field[3]);
-    struct ls_pcie_vusb_slot *slot = &vusb->slot[slot_id];
-    struct xhci_trb event_trb;
-
-    printk("disable slot(%d)\n", slot_id);
+    struct ls_pcie_vusb_slot *slot;
+    struct xhci_trb event_trb = {0};
+    int i;
 
     event_trb.field[0] = vusb->crcr.deq_addr;
     event_trb.field[1] = 0;
-    event_trb.field[2] = COMP_CODE(COMP_SUCCESS);
     event_trb.field[3] = XHCI_SLOT(slot_id) | XHCI_TRB_TYPE(TRB_COMPLETION);
 
-    ls_pcie_vusb_addr_free(vusb, slot->address);
-    ls_pcie_vusb_free_slot(vusb, slot_id);
+    if (slot_id < 1 || slot_id >= ARRAY_SIZE(vusb->slot)) {
+        event_trb.field[2] = COMP_CODE(COMP_SLOT_NOT_ENABLED_ERROR);
+        goto out;
+    }
 
+    slot = &vusb->slot[slot_id];
+
+    if (!slot->vusb || slot->state == SLOT_STATE_DISABLE) {
+        event_trb.field[2] = COMP_CODE(COMP_SLOT_NOT_ENABLED_ERROR);
+        goto out;
+    }
+
+    spin_lock(&slot->lock);
     slot->state = SLOT_STATE_DISABLE;
-    slot->address = 0xff;
-    slot->port = NULL;
+    spin_unlock(&slot->lock);
+
+    flush_work(&slot->work);
+    ls_pcie_vusb_flush_slot(slot, -ECONNRESET);
+    flush_work(&slot->complete_work);
+
+    for (i = 0; i < ARRAY_SIZE(slot->ep); i++) {
+        struct ls_pcie_vusb_ep *ep = &slot->ep[i];
+        spin_lock(&slot->lock);
+        ep->ep_ring.deq_addr = 0;
+        ep->ep_ring.ccs = 0;
+        ep->state = EP_STATE_DISABLE;
+        spin_unlock(&slot->lock);
+    }
+
+    ls_pcie_vusb_addr_free(vusb, slot->address);
 
     vusb->dcbaa->dev_ctx_ptrs[slot_id] = 0;
 
-    /* free slot resource */
-    if (slot->input.ctx != NULL) {
-        dma_free_coherent(vusb->pcie->pci.dev, sizeof(struct xhci_device_ctx), slot->input.ctx, slot->input.dma);
+    if (slot->input.ctx) {
+        dma_free_coherent(vusb->pcie->pci.dev, sizeof(struct xhci_input_ctx),
+                          slot->input.ctx, slot->input.dma);
         slot->input.ctx = NULL;
     }
 
-    if (slot->dev.ctx != NULL) {
-        dma_free_coherent(vusb->pcie->pci.dev, sizeof(struct xhci_device_ctx), slot->dev.ctx, slot->dev.dma);
+    if (slot->dev.ctx) {
+        dma_free_coherent(vusb->pcie->pci.dev, sizeof(struct xhci_device_ctx),
+                          slot->dev.ctx, slot->dev.dma);
         slot->dev.ctx = NULL;
     }
 
+    ls_pcie_vusb_free_slot(vusb, slot_id);
+    slot->address = 0xff;
+    slot->port = NULL;
+
+    event_trb.field[2] = COMP_CODE(COMP_SUCCESS);
+
+out:
     ls_pcie_vusb_post_event(vusb, &event_trb);
 
     return 0;
@@ -1749,366 +1737,376 @@ static void ls_pcie_vusb_addr_free(struct ls_pcie_vusb *vusb, uint8_t addr)
 static int addr_dev_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
 {
     int slot_id = XHCI_SLOT_GET(trb->field[3]);
-    struct ls_pcie_vusb_slot *slot = &vusb->slot[slot_id];
-    struct ls_pcie_vusb_port *port = slot->port;
+    bool bsr = XHCI_BSR_GET(trb->field[3]);
+    struct ls_pcie_vusb_slot *slot;
+    struct ls_pcie_vusb_port *port;
+    struct xhci_input_ctx *input_ctx;
+    struct xhci_trb event_trb = {0};
+    enum xhci_comp_code code = COMP_SUCCESS;
+    uint8_t port_index;
+    uint8_t addr = 0;
+    int ret;
 
-    if (slot_id < 1 || slot_id >= (int)ARRAY_SIZE(vusb->slot) || slot->vusb == NULL) {
-        return -1;
+    event_trb.field[0] = vusb->crcr.deq_addr;
+    event_trb.field[1] = 0;
+    event_trb.field[3] = XHCI_SLOT(slot_id) | XHCI_TRB_TYPE(TRB_COMPLETION);
+
+    if (slot_id < 1 || slot_id >= ARRAY_SIZE(vusb->slot)) {
+        code = COMP_SLOT_NOT_ENABLED_ERROR;
+        goto out;
     }
 
-    /* fetch dcbaa */
-    ls_pcie_vusb_read_remote_mem(vusb, (phys_addr_t)(vusb->cpu_dcbaa), (phys_addr_t)(vusb->dcbaa->dma), sizeof (vusb->dcbaa->dev_ctx_ptrs));
+    slot = &vusb->slot[slot_id];
 
-    /* alloc input ctx dma memory */
-    printk("vusb->slot[%x].input.cpu_ctx = %llx\n", slot_id, slot->input.cpu_ctx);
-    if (slot->input.ctx == NULL) {
-        slot->input.ctx = dma_alloc_coherent(vusb->pcie->pci.dev, sizeof (struct xhci_input_ctx), &slot->input.dma, GFP_KERNEL);
+    if (!slot->vusb) {
+        code = COMP_SLOT_NOT_ENABLED_ERROR;
+        goto out;
     }
-    /* alloc output ctx dma memory */
-    printk("vusb->slot[%d].dev.cpu_ctx = %llx\n", slot_id, slot->dev.cpu_ctx);
-    if (slot->dev.ctx == NULL) {
-        slot->dev.ctx = dma_alloc_coherent(vusb->pcie->pci.dev, sizeof (struct xhci_device_ctx), &slot->dev.dma, GFP_KERNEL);
+
+    /*
+     * 4.6.5:
+     *   BSR = 1 requires the slot to be in the Enabled state.
+     *   BSR = 0 requires the slot to be in the Enabled or Default state.
+     */
+    if (bsr) {
+        if (slot->state != SLOT_STATE_ENABLE)
+            code = COMP_CONTEXT_STATE_ERROR;
+    } else {
+        if (slot->state != SLOT_STATE_ENABLE &&
+            slot->state != SLOT_STATE_DEFAULT)
+            code = COMP_CONTEXT_STATE_ERROR;
+    }
+
+    if (code != COMP_SUCCESS)
+        goto out;
+
+    /* Fetch DCBAA to obtain the Output Device Context pointer. */
+    ret = ls_pcie_vusb_read_remote_mem(vusb, (phys_addr_t)vusb->cpu_dcbaa,
+                                       (phys_addr_t)vusb->dcbaa->dma,
+                                       sizeof(vusb->dcbaa->dev_ctx_ptrs));
+    if (ret) {
+        code = COMP_USB_TRANSACTION_ERROR;
+        goto out;
+    }
+
+    slot->dev.cpu_ctx = vusb->dcbaa->dev_ctx_ptrs[slot_id];
+    if (!slot->dev.cpu_ctx) {
+        code = COMP_TRB_ERROR;
+        goto out;
+    }
+
+    if (!slot->input.ctx) {
+        slot->input.ctx = dma_alloc_coherent(vusb->pcie->pci.dev,
+                                             sizeof(struct xhci_input_ctx),
+                                             &slot->input.dma, GFP_KERNEL);
+        if (!slot->input.ctx) {
+            code = COMP_RESOURCE_ERROR;
+            goto out;
+        }
+    }
+
+    if (!slot->dev.ctx) {
+        slot->dev.ctx = dma_alloc_coherent(vusb->pcie->pci.dev,
+                                           sizeof(struct xhci_device_ctx),
+                                           &slot->dev.dma, GFP_KERNEL);
+        if (!slot->dev.ctx) {
+            code = COMP_RESOURCE_ERROR;
+            goto out;
+        }
     }
 
     slot->input.cpu_ctx = trb->field[0] | ((uint64_t)trb->field[1] << 32);
-    slot->dev.cpu_ctx = vusb->dcbaa->dev_ctx_ptrs[slot_id];
+    if (!slot->input.cpu_ctx) {
+        code = COMP_PARAMETER_ERROR;
+        goto out;
+    }
 
-    /* fetch input ctx */
-    ls_pcie_vusb_read_remote_mem(vusb, (phys_addr_t)(slot->input.cpu_ctx), (phys_addr_t)(slot->input.dma),
-				     sizeof(struct xhci_input_ctx));
+    ret = ls_pcie_vusb_read_remote_mem(vusb, (phys_addr_t)slot->input.cpu_ctx,
+                                       (phys_addr_t)slot->input.dma,
+                                       sizeof(struct xhci_input_ctx));
+    if (ret) {
+        code = COMP_USB_TRANSACTION_ERROR;
+        goto out;
+    }
 
-    struct xhci_input_ctx *input_ctx = slot->input.ctx;
-    uint8_t port_index = XHCI_SLOT_CTX_PORT_IDX(input_ctx->slot_ctx.dev_info2);
-    uint8_t hub = XHCI_SLOT_CTX_HUB(input_ctx->slot_ctx.dev_info);
-    uint8_t root_hub_port = XHCI_SLOT_CTX_PORTS(input_ctx->slot_ctx.dev_info2);
-    uint8_t root_string = XHCI_SLOT_CTX_ROOT_STRING(input_ctx->slot_ctx.dev_info);
-    /* 根据 root_string 找到 root hub port, 并把这个 slot 绑定到这个 port 上 */
-    printk("slot_id = %d port_index = %d, hub = %d, root_hub_port = %d, root_string = %d", slot_id, port_index, hub, root_hub_port, root_string);
+    input_ctx = slot->input.ctx;
 
-    if (XHCI_BSR_GET(trb->field[3])) {
-        /* When this flag is set to ‘0’ the Address Device Command shall generate a USB SET_ADDRESS request to the device */
-        /* When this flag is set to ‘1’ the Address Device Command shall not generate a USB SET_ADDRESS request */
-        printk("When this flag is set to 1 the Address Device Command shall not generate a USB SET_ADDRESS request\n");
+    if ((input_ctx->control_ctx.add_flags & (BIT(0) | BIT(1))) !=
+            (BIT(0) | BIT(1)) ||
+        (input_ctx->control_ctx.add_flags & ~(BIT(0) | BIT(1))) ||
+        input_ctx->control_ctx.drop_flags) {
+        code = COMP_PARAMETER_ERROR;
+        goto out;
+    }
 
-        /* show input ctx */
-        printk("dev_info = %x, dev_info2 = %x, tt_info = %x, dev_state = %x \n", slot->input.ctx->slot_ctx.dev_info, 
-                                                slot->input.ctx->slot_ctx.dev_info2,
-                                                slot->input.ctx->slot_ctx.tt_info,
-                                                slot->input.ctx->slot_ctx.dev_state);
+    port_index = XHCI_SLOT_CTX_PORT_IDX(input_ctx->slot_ctx.dev_info2);
+    if (port_index < 1 || port_index > LS_PCIE_VUSB_PORT_NUM) {
+        code = COMP_PARAMETER_ERROR;
+        goto out;
+    }
 
-        printk("ep_info = %x, ep_info2 = %x, deq = %llx, tx_info = %x \n", slot->input.ctx->ep_ctx[0].ep_info, 
-                                                slot->input.ctx->ep_ctx[0].ep_info2,
-                                                slot->input.ctx->ep_ctx[0].deq,
-                                                slot->input.ctx->ep_ctx[0].tx_info);
-        slot->ep[0].ep_ring.ccs = 1;
-        slot->ep[0].ep_ring.deq_addr = slot->input.ctx->ep_ctx[0].deq & ~0xf;
+    port = &vusb->port[port_index - 1];
+    if (!slot->port)
+        slot->port = port;
 
-        printk("add_flags = %x, drop_flags = %x\n", slot->input.ctx->control_ctx.add_flags, 
-                                                slot->input.ctx->control_ctx.drop_flags);
-
-        slot->dev.ctx->slot_ctx = slot->input.ctx->slot_ctx;
-        slot->dev.ctx->ep_ctx[0] = slot->input.ctx->ep_ctx[0];
-
+    if (bsr) {
+        slot->dev.ctx->slot_ctx = input_ctx->slot_ctx;
+        slot->dev.ctx->ep_ctx[0] = input_ctx->ep_ctx[0];
         slot->dev.ctx->ep_ctx[0].ep_info &= ~EP_STATE_MASK;
         slot->dev.ctx->ep_ctx[0].ep_info |= EP_STATE_RUNNING;
         slot->ep[0].state = EP_STATE_RUNNING;
+        slot->ep[0].ep_ring.deq_addr = input_ctx->ep_ctx[0].deq & ~0xf;
+        slot->ep[0].ep_ring.ccs = input_ctx->ep_ctx[0].deq & 0x1;
 
-        slot->dev.ctx->slot_ctx.dev_state &= ~SLOT_STATE_MASK;
+        slot->dev.ctx->slot_ctx.dev_state &= ~(SLOT_STATE_MASK | 0xff);
         slot->dev.ctx->slot_ctx.dev_state |= SET_SLOT_STATE(SLOT_STATE_DEFAULT);
+        slot->address = 0;
         slot->state = SLOT_STATE_DEFAULT;
-
-        /* bind root hub port */
-        if (port == NULL) {
-            printk("slot (%d) bind port (%d)\n", slot_id, port_index - 1);
-            slot->port = &vusb->port[port_index - 1];
-        }
     } else {
-        printk("When this flag is set to 0 the Address Device Command shall generate a USB SET_ADDRESS request to the device\n");
-        /* show input ctx */
-        printk("dev_info = %x, dev_info2 = %x, tt_info = %x, dev_state = %x \n", slot->input.ctx->slot_ctx.dev_info, 
-                                                slot->input.ctx->slot_ctx.dev_info2,
-                                                slot->input.ctx->slot_ctx.tt_info,
-                                                slot->input.ctx->slot_ctx.dev_state);
+        addr = ls_pcie_vusb_addr_alloc(vusb);
+        if (!addr) {
+            code = COMP_RESOURCE_ERROR;
+            goto out;
+        }
 
-        printk("ep_info = %x, ep_info2 = %x, deq = %llx, tx_info = %x \n", slot->input.ctx->ep_ctx[0].ep_info, 
-                                                slot->input.ctx->ep_ctx[0].ep_info2,
-                                                slot->input.ctx->ep_ctx[0].deq,
-                                                slot->input.ctx->ep_ctx[0].tx_info);
-
-        if (slot->port == NULL && port_index >= 1 &&
-            port_index <= LS_PCIE_VUSB_PORT_NUM)
-            slot->port = &vusb->port[port_index - 1];
-        port = slot->port;
-
-        uint8_t addr = ls_pcie_vusb_addr_alloc(vusb);
-        /* construct set_address setup packet to be send the device, call uplayer api */
-        if (addr >= 1 && port && port->vdev && port->vdev->ops &&
-            port->vdev->ops->set_address) {
-            if (port->vdev->addr == 0)
-                port->vdev->addr = addr;
-            /* wait set_address success */
-            printk("address %d allocated for slot %d\n", addr, slot_id);
+        if (port->vdev && port->vdev->ops && port->vdev->ops->set_address) {
             port->vdev->ops->set_address(port->vdev, addr);
         }
 
-        slot->address = addr;
-        slot->ep[0].ep_ring.ccs = 1;
-        slot->ep[0].ep_ring.deq_addr = slot->input.ctx->ep_ctx[0].deq & ~0xf;
-
-        printk("add_flags = %x, drop_flags = %x\n", slot->input.ctx->control_ctx.add_flags, 
-                                                slot->input.ctx->control_ctx.drop_flags);
-
-        slot->dev.ctx->slot_ctx = slot->input.ctx->slot_ctx;
-        slot->dev.ctx->ep_ctx[0] = slot->input.ctx->ep_ctx[0];
-
+        slot->dev.ctx->slot_ctx = input_ctx->slot_ctx;
+        slot->dev.ctx->ep_ctx[0] = input_ctx->ep_ctx[0];
         slot->dev.ctx->ep_ctx[0].ep_info &= ~EP_STATE_MASK;
         slot->dev.ctx->ep_ctx[0].ep_info |= EP_STATE_RUNNING;
+        slot->ep[0].state = EP_STATE_RUNNING;
+        slot->ep[0].ep_ring.deq_addr = input_ctx->ep_ctx[0].deq & ~0xf;
+        slot->ep[0].ep_ring.ccs = input_ctx->ep_ctx[0].deq & 0x1;
 
-        slot->dev.ctx->slot_ctx.dev_state &= ~SLOT_STATE_MASK;
-        slot->dev.ctx->slot_ctx.dev_state |= SET_SLOT_STATE(SLOT_STATE_ADDRESSED);
-        slot->dev.ctx->slot_ctx.dev_state |= addr;
+        slot->dev.ctx->slot_ctx.dev_state &= ~(SLOT_STATE_MASK | 0xff);
+        slot->dev.ctx->slot_ctx.dev_state |=
+            SET_SLOT_STATE(SLOT_STATE_ADDRESSED) | addr;
+        slot->address = addr;
         slot->state = SLOT_STATE_ADDRESSED;
     }
 
-    /* update output ctx */
-    ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)slot->dev.cpu_ctx, (phys_addr_t)slot->dev.dma, sizeof (struct xhci_device_ctx));
+    ret = ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)slot->dev.cpu_ctx,
+                                        (phys_addr_t)slot->dev.dma,
+                                        sizeof(struct xhci_device_ctx));
+    if (ret)
+        code = COMP_USB_TRANSACTION_ERROR;
 
-    /* post event */
-    struct xhci_trb event_trb;
-    event_trb.field[0] = vusb->crcr.deq_addr;
-    event_trb.field[1] = 0;
-    event_trb.field[2] = COMP_CODE(COMP_SUCCESS);
-    event_trb.field[3] = XHCI_SLOT(slot_id) | XHCI_TRB_TYPE(TRB_COMPLETION);
-
+out:
+    event_trb.field[2] = COMP_CODE(code);
     ls_pcie_vusb_post_event(vusb, &event_trb);
 
     return 0;
 }
 
-static void ls_pcie_vusb_ep_clear_tokens(struct ls_pcie_vusb_ep *ep);
+static void ls_pcie_vusb_ep_clear_tokens(struct ls_pcie_vusb_slot *slot, int ep_index);
 
 static int reset_dev_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
 {
-    int slot = XHCI_SLOT_GET(trb->field[3]);
-    struct ls_pcie_vusb_slot *vslot;
-    enum xhci_slot_state state;
-    struct xhci_trb event_trb;
+    int slot_id = XHCI_SLOT_GET(trb->field[3]);
+    struct ls_pcie_vusb_slot *slot;
+    struct xhci_trb event_trb = {0};
+    enum xhci_comp_code code = COMP_SUCCESS;
+    int ep_index;
+    int ret;
 
-    if (slot < 1 || slot >= ARRAY_SIZE(vusb->slot))
-        return -EINVAL;
-
-    vslot = &vusb->slot[slot];
-    state = vslot->state;
-
-    event_trb.field[0] = vusb->crcr.deq_addr & ~(0xf);
+    event_trb.field[0] = vusb->crcr.deq_addr & ~0xf;
     event_trb.field[1] = 0;
-    event_trb.field[3] = XHCI_SLOT(slot) | XHCI_TRB_TYPE(TRB_COMPLETION);
+    event_trb.field[3] = XHCI_SLOT(slot_id) | XHCI_TRB_TYPE(TRB_COMPLETION);
 
-    if (!vslot->vusb || !vslot->dev.ctx) {
-        event_trb.field[2] = COMP_CODE(COMP_TRB_ERROR);
-        ls_pcie_vusb_post_event(vusb, &event_trb);
-        return 0;
+    if (slot_id < 1 || slot_id >= ARRAY_SIZE(vusb->slot)) {
+        code = COMP_SLOT_NOT_ENABLED_ERROR;
+        goto out;
     }
 
-    if (state == SLOT_STATE_ADDRESSED || state == SLOT_STATE_CONFIGURED) {
-        /*
-            If the Device Slot is in the Addressed or Configured state:
-            • Abort any USB transactions to the Device.
-            • Set the Slot State field of Slot Context to the Default state.
-            • Set the Context Entries field of Slot Context to ‘1’.
-            • Set the USB Device Address field of Slot Context to ‘0’.
-            • For each Endpoint Context of the Device Context (except the Default Control
-            Endpoint):
-                • Set the Endpoint Context EP State field to Disabled
-        */
-        event_trb.field[2] = COMP_CODE(COMP_SUCCESS);
-        printk("reset slot ctx!!\n");
+    slot = &vusb->slot[slot_id];
 
-        ls_pcie_vusb_addr_free(vusb, vslot->address);
-        vslot->address = 0;
-        vslot->state = SLOT_STATE_DEFAULT;
-
-        /* Keep EP0 running, disable EP1..EP30 and drop queued tokens. */
-        for (int ep_index = 1; ep_index < ARRAY_SIZE(vslot->ep); ep_index++) {
-            vslot->dev.ctx->ep_ctx[ep_index].ep_info &= ~EP_STATE_MASK;
-            vslot->dev.ctx->ep_ctx[ep_index].ep_info |= EP_STATE_DISABLE;
-            vslot->dev.ctx->ep_ctx[ep_index].deq = 0;
-            vslot->ep[ep_index].state = EP_STATE_DISABLE;
-            ls_pcie_vusb_ep_clear_tokens(&vslot->ep[ep_index]);
-        }
-
-        /*
-         * Slot back to Default:
-         * - slot state = Default
-         * - context entries = 1 (EP0 only)
-         * - USB device address = 0
-         */
-        vslot->dev.ctx->slot_ctx.dev_state &= ~(SLOT_STATE_MASK | 0xff);
-        vslot->dev.ctx->slot_ctx.dev_state |= SET_SLOT_STATE(SLOT_STATE_DEFAULT);
-        vslot->dev.ctx->slot_ctx.dev_info &= ~SLOT_CTX_ENTR;
-        vslot->dev.ctx->slot_ctx.dev_info |= SET_SLOT_CTX_ENTR(1);
-
-        if (ls_pcie_vusb_write_remote_mem(vusb,
-                                          (phys_addr_t)vslot->dev.cpu_ctx,
-                                          (phys_addr_t)vslot->dev.dma,
-                                          sizeof(struct xhci_device_ctx))) {
-            event_trb.field[2] = COMP_CODE(COMP_USB_TRANSACTION_ERROR);
-        }
-    } else {
-        event_trb.field[2] = COMP_CODE(COMP_CONTEXT_STATE_ERROR);
-        printk("current state not reset slot ctx!!\n");
+    if (!slot->vusb) {
+        code = COMP_SLOT_NOT_ENABLED_ERROR;
+        goto out;
     }
 
+    if (!slot->dev.ctx) {
+        code = COMP_TRB_ERROR;
+        goto out;
+    }
+
+    if (!slot->dev.cpu_ctx) {
+        code = COMP_TRB_ERROR;
+        goto out;
+    }
+
+    if (slot->state != SLOT_STATE_ADDRESSED &&
+        slot->state != SLOT_STATE_CONFIGURED) {
+        code = COMP_CONTEXT_STATE_ERROR;
+        goto out;
+    }
+
+    flush_work(&slot->work);
+    ls_pcie_vusb_flush_slot(slot, -ESHUTDOWN);
+    flush_work(&slot->complete_work);
+
+    ls_pcie_vusb_addr_free(vusb, slot->address);
+    slot->address = 0;
+
+    slot->dev.ctx->ep_ctx[0].ep_info &= ~EP_STATE_MASK;
+    slot->dev.ctx->ep_ctx[0].ep_info |= EP_STATE_RUNNING;
+    slot->ep[0].state = EP_STATE_RUNNING;
+
+    for (ep_index = 1; ep_index < ARRAY_SIZE(slot->ep); ep_index++) {
+        slot->dev.ctx->ep_ctx[ep_index].ep_info &= ~EP_STATE_MASK;
+        slot->dev.ctx->ep_ctx[ep_index].ep_info |= EP_STATE_DISABLE;
+        slot->dev.ctx->ep_ctx[ep_index].deq = 0;
+        slot->ep[ep_index].state = EP_STATE_DISABLE;
+    }
+
+    slot->dev.ctx->slot_ctx.dev_state &= ~(SLOT_STATE_MASK | 0xff);
+    slot->dev.ctx->slot_ctx.dev_state |= SET_SLOT_STATE(SLOT_STATE_DEFAULT);
+    slot->dev.ctx->slot_ctx.dev_info &= ~SLOT_CTX_ENTR;
+    slot->dev.ctx->slot_ctx.dev_info |= SET_SLOT_CTX_ENTR(1);
+    slot->state = SLOT_STATE_DEFAULT;
+
+    ret = ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)slot->dev.cpu_ctx,
+                                        (phys_addr_t)slot->dev.dma,
+                                        sizeof(struct xhci_device_ctx));
+    if (ret)
+        code = COMP_USB_TRANSACTION_ERROR;
+
+out:
+    event_trb.field[2] = COMP_CODE(code);
     ls_pcie_vusb_post_event(vusb, &event_trb);
 
     return 0;
 }
 
-static void ls_pcie_vusb_ep_clear_tokens(struct ls_pcie_vusb_ep *ep)
+static void ls_pcie_vusb_ep_clear_tokens(struct ls_pcie_vusb_slot *slot, int ep_index)
 {
-    spin_lock(&ep->lock);
+    struct ls_pcie_vusb_ep *ep = &slot->ep[ep_index];
+
+    spin_lock(&slot->lock);
     while (!list_empty(&ep->token_list)) {
         struct ls_pcie_vusb_ep_token *token =
             list_first_entry(&ep->token_list, struct ls_pcie_vusb_ep_token, node);
-        list_del(&token->node);
+        list_del_init(&token->node);
         kfree(token);
     }
-    spin_unlock(&ep->lock);
+    spin_unlock(&slot->lock);
 }
 
 static void ls_pcie_vusb_ep_apply_add(struct ls_pcie_vusb_slot *slot, int ep_index)
 {
-    printk("add endpoint ep_index = %d, ep_info = %x, ep_info2 = %x, deq = %llx, tx_info = %x \n",
-           ep_index,
-           slot->input.ctx->ep_ctx[ep_index].ep_info,
-           slot->input.ctx->ep_ctx[ep_index].ep_info2,
-           slot->input.ctx->ep_ctx[ep_index].deq,
-           slot->input.ctx->ep_ctx[ep_index].tx_info);
-
-    slot->dev.ctx->slot_ctx.dev_info = slot->input.ctx->slot_ctx.dev_info;
     slot->dev.ctx->ep_ctx[ep_index] = slot->input.ctx->ep_ctx[ep_index];
     slot->dev.ctx->ep_ctx[ep_index].ep_info &= ~EP_STATE_MASK;
     slot->dev.ctx->ep_ctx[ep_index].ep_info |= EP_STATE_RUNNING;
     slot->ep[ep_index].state = EP_STATE_RUNNING;
     slot->ep[ep_index].ep_ring.deq_addr = slot->input.ctx->ep_ctx[ep_index].deq & ~0xf;
-    slot->ep[ep_index].ep_ring.ccs = 1;
+    slot->ep[ep_index].ep_ring.ccs = slot->input.ctx->ep_ctx[ep_index].deq & 0x1;
 }
 
 static void ls_pcie_vusb_ep_apply_drop(struct ls_pcie_vusb_slot *slot, int ep_index)
 {
-    printk("drop endpoint ep_index = %d, ep_info = %x, ep_info2 = %x, deq = %llx, tx_info = %x \n",
-           ep_index,
-           slot->input.ctx->ep_ctx[ep_index].ep_info,
-           slot->input.ctx->ep_ctx[ep_index].ep_info2,
-           slot->input.ctx->ep_ctx[ep_index].deq,
-           slot->input.ctx->ep_ctx[ep_index].tx_info);
-
     slot->dev.ctx->ep_ctx[ep_index].ep_info &= ~EP_STATE_MASK;
     slot->dev.ctx->ep_ctx[ep_index].ep_info |= EP_STATE_DISABLE;
     slot->dev.ctx->ep_ctx[ep_index].deq = 0;
     slot->ep[ep_index].state = EP_STATE_DISABLE;
-    ls_pcie_vusb_ep_clear_tokens(&slot->ep[ep_index]);
+    ls_pcie_vusb_ep_clear_tokens(slot, ep_index);
 }
 
-static int ls_pcie_vusb_config_ep(struct ls_pcie_vusb_slot *slot)
+static enum xhci_comp_code ls_pcie_vusb_config_ep(struct ls_pcie_vusb_slot *slot)
 {
-    const int xhci_ep_ctx0_flag_bit = 1; /* add/drop flag bit1 maps to ep0 context */
+    struct xhci_input_control_ctx *ctrl;
+    uint32_t add_flags;
+    uint32_t drop_flags;
+    int ep_index;
+    int last_ctx_entry = 1;
+    bool ep_running = false;
+
     if (!slot || !slot->input.ctx || !slot->dev.ctx)
-        return -EINVAL;
+        return COMP_TRB_ERROR;
 
-    /*
-     * xHCI add/drop flag bitmap:
-     * bit0 -> Slot Context, bit1 -> EP0 Context, bit2.. -> EP1.. contexts.
-     * We only handle EP1..EP30 here, so skip Slot+EP0 by shifting 2 bits.
-     */
-    uint32_t add_flags = slot->input.ctx->control_ctx.add_flags >> (xhci_ep_ctx0_flag_bit + 1);
-    uint32_t drop_flags = slot->input.ctx->control_ctx.drop_flags >> (xhci_ep_ctx0_flag_bit + 1);
+    ctrl = &slot->input.ctx->control_ctx;
+    add_flags = ctrl->add_flags;
+    drop_flags = ctrl->drop_flags;
 
-    /* Endpoint Context 1..30, skip ep0 (context 0) */
-    for (int ep_index = 1; ep_index < 31; ep_index++) {
-        int ep_flag_bit = ep_index - 1; /* after >>2, bit0 maps to EP1 */
-        bool add = !!(add_flags & BIT(ep_flag_bit));
-        bool drop = !!(drop_flags & BIT(ep_flag_bit));
+    /* check, A0 = 1, A1 = 0, D0 = 0, D1 = 0 */
+    if (!(add_flags & BIT(0)) ||
+        (drop_flags & BIT(0)) ||
+        (drop_flags & BIT(1)) ||
+        (add_flags & BIT(1)))
+        return COMP_PARAMETER_ERROR;
 
-        if (!add && !drop)
-            continue;
+    /* endpoint is run, notify trb error  */
+    for (ep_index = 1; ep_index < 31; ep_index++) {
+        uint32_t flag = BIT(ep_index + 1);
+        bool add = !!(add_flags & flag);
+        bool drop = !!(drop_flags & flag);
 
-        if (add && drop) {
-            printk("drop and add endpoint ep_index = %d\n", ep_index);
-            ls_pcie_vusb_ep_clear_tokens(&slot->ep[ep_index]);
-            ls_pcie_vusb_ep_apply_add(slot, ep_index);
-            continue;
-        }
+        if (add && !drop && slot->ep[ep_index].state != EP_STATE_DISABLE)
+            return COMP_TRB_ERROR;
+    }
+
+    for (ep_index = 1; ep_index < 31; ep_index++) {
+        uint32_t flag = BIT(ep_index + 1);
+        bool add = !!(add_flags & flag);
+        bool drop = !!(drop_flags & flag);
+
+        if (drop && !add && slot->ep[ep_index].state != EP_STATE_DISABLE)
+            ls_pcie_vusb_ep_apply_drop(slot, ep_index);
+    }
+
+    for (ep_index = 1; ep_index < 31; ep_index++) {
+        uint32_t flag = BIT(ep_index + 1);
+        bool add = !!(add_flags & flag);
+        bool drop = !!(drop_flags & flag);
 
         if (add) {
-            if (slot->ep[ep_index].state == EP_STATE_RUNNING) {
-                printk("add flag ep state error!!!!!!!!!\n");
-                continue;
-            }
+            if (drop)
+                ls_pcie_vusb_ep_clear_tokens(slot, ep_index);
             ls_pcie_vusb_ep_apply_add(slot, ep_index);
-            continue;
         }
-
-        if (slot->ep[ep_index].state == EP_STATE_DISABLE) {
-            printk("drop flag ep state error!!!!!!!!!\n");
-            continue;
-        }
-        ls_pcie_vusb_ep_apply_drop(slot, ep_index);
     }
 
-    bool ep_running = false;
-    int last_ctx_entry = 1; /* at least ep0 */
-    for (int i = 1; i < 31; i++) {
-        if (slot->ep[i].state == EP_STATE_RUNNING) {
+    /* A0 = 1: copy the Slot Context fields from the Input Context. */
+    slot->dev.ctx->slot_ctx.dev_info = slot->input.ctx->slot_ctx.dev_info;
+    slot->dev.ctx->slot_ctx.dev_info2 = slot->input.ctx->slot_ctx.dev_info2;
+    slot->dev.ctx->slot_ctx.tt_info = slot->input.ctx->slot_ctx.tt_info;
+
+    for (ep_index = 1; ep_index < 31; ep_index++) {
+        if (slot->ep[ep_index].state == EP_STATE_RUNNING) {
             ep_running = true;
-            last_ctx_entry = i + 1;
+            last_ctx_entry = ep_index + 1; /* DCI */
         }
     }
 
-    if (ep_running)
-    {
-        /* update contex entries */
-        printk("config_ep_handler SLOT_STATE_CONFIGURED: slot_id = %d, slot_state = %d\n", slot->id, slot->state);
-        slot->dev.ctx->slot_ctx.dev_info = slot->input.ctx->slot_ctx.dev_info;
-        slot->dev.ctx->slot_ctx.dev_info2 = slot->input.ctx->slot_ctx.dev_info2;
-        /* update tt flag */
-        slot->dev.ctx->slot_ctx.tt_info = slot->input.ctx->slot_ctx.tt_info;
-        /* switch slot contex to configed state */
-        slot->dev.ctx->slot_ctx.dev_state &= ~SLOT_STATE_MASK;
-        slot->dev.ctx->slot_ctx.dev_state |= SET_SLOT_STATE(SLOT_STATE_CONFIGURED); // Slot State
-        slot->dev.ctx->slot_ctx.dev_info &= ~SLOT_CTX_ENTR;
+    slot->dev.ctx->slot_ctx.dev_state &= ~SLOT_STATE_MASK;
+    slot->dev.ctx->slot_ctx.dev_info &= ~SLOT_CTX_ENTR;
+
+    if (ep_running) {
+        slot->dev.ctx->slot_ctx.dev_state |= SET_SLOT_STATE(SLOT_STATE_CONFIGURED);
         slot->dev.ctx->slot_ctx.dev_info |= SET_SLOT_CTX_ENTR(last_ctx_entry);
         slot->state = SLOT_STATE_CONFIGURED;
-    }
-    else
-    {
-        /* and transition a Device Slot from the Addressed to the Configured state */
-        printk("config_ep_handler SLOT_STATE_ADDRESSED: slot_id = %d, slot_state = %d\n", slot->id, slot->state);
-        slot->dev.ctx->slot_ctx.dev_state &= ~SLOT_STATE_MASK;
-        slot->dev.ctx->slot_ctx.dev_state |= SET_SLOT_STATE(SLOT_STATE_ADDRESSED); // Slot State
-        slot->dev.ctx->slot_ctx.dev_info &= ~SLOT_CTX_ENTR;
+    } else {
+        slot->dev.ctx->slot_ctx.dev_state |= SET_SLOT_STATE(SLOT_STATE_ADDRESSED);
         slot->dev.ctx->slot_ctx.dev_info |= SET_SLOT_CTX_ENTR(1);
         slot->state = SLOT_STATE_ADDRESSED;
     }
 
-    return 0;
+    return COMP_SUCCESS;
 }
 
-static int ls_pcie_vusb_deconfig_ep( struct ls_pcie_vusb_slot *slot)
+static enum xhci_comp_code ls_pcie_vusb_deconfig_ep(struct ls_pcie_vusb_slot *slot)
 {
-    if (!slot || !slot->dev.ctx)
-        return -EINVAL;
+    int ep_index;
 
-    for (int ep_index = 1; ep_index < 31; ep_index++) {
+    if (!slot || !slot->dev.ctx)
+        return COMP_TRB_ERROR;
+
+    for (ep_index = 1; ep_index < 31; ep_index++) {
         struct ls_pcie_vusb_ep *ep = &slot->ep[ep_index];
 
-        spin_lock(&ep->lock);
-        while (!list_empty(&ep->token_list)) {
-            struct ls_pcie_vusb_ep_token *token = list_first_entry(&ep->token_list, struct ls_pcie_vusb_ep_token, node);
-            list_del(&token->node);
-            kfree(token);
-        }
-        spin_unlock(&ep->lock);
+        ls_pcie_vusb_ep_clear_tokens(slot, ep_index);
 
         slot->dev.ctx->ep_ctx[ep_index].ep_info &= ~EP_STATE_MASK;
         slot->dev.ctx->ep_ctx[ep_index].ep_info |= EP_STATE_DISABLE;
@@ -2122,15 +2120,16 @@ static int ls_pcie_vusb_deconfig_ep( struct ls_pcie_vusb_slot *slot)
     slot->dev.ctx->slot_ctx.dev_info |= SET_SLOT_CTX_ENTR(1);
     slot->state = SLOT_STATE_ADDRESSED;
 
-    return 0;
+    return COMP_SUCCESS;
 }
 
 static int config_ep_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
 {
     int slot_id = XHCI_SLOT_GET(trb->field[3]);
-    struct ls_pcie_vusb_slot *slot = &vusb->slot[slot_id];
-    uint8_t dc = XHCI_TRB_DC(trb->field[3]); // decoinfig
+    struct ls_pcie_vusb_slot *slot;
+    uint8_t dc = XHCI_TRB_DC(trb->field[3]);
     struct xhci_trb event_trb = {0};
+    enum xhci_comp_code code;
     int ret;
 
     if (slot_id <= 0 || slot_id >= ARRAY_SIZE(vusb->slot)) {
@@ -2138,64 +2137,77 @@ static int config_ep_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
         goto out;
     }
 
-    /* fetch dcbaa */
-    ret = ls_pcie_vusb_read_remote_mem(vusb,(phys_addr_t)(vusb->cpu_dcbaa), (phys_addr_t)(vusb->dcbaa->dma), sizeof (vusb->dcbaa->dev_ctx_ptrs));
+    slot = &vusb->slot[slot_id];
+
+    if (!slot->vusb) {
+        event_trb.field[2] = COMP_CODE(COMP_SLOT_NOT_ENABLED_ERROR);
+        goto out;
+    }
+
+    /* Fetch DCBAA to obtain the Output Device Context pointer. */
+    ret = ls_pcie_vusb_read_remote_mem(vusb, (phys_addr_t)vusb->cpu_dcbaa,
+                                       (phys_addr_t)vusb->dcbaa->dma,
+                                       sizeof(vusb->dcbaa->dev_ctx_ptrs));
     if (ret) {
         event_trb.field[2] = COMP_CODE(COMP_USB_TRANSACTION_ERROR);
         goto out;
     }
 
-    slot->input.cpu_ctx = trb->field[0] | ((uint64_t)trb->field[1] << 32);
     slot->dev.cpu_ctx = vusb->dcbaa->dev_ctx_ptrs[slot_id];
-    if (!slot->input.cpu_ctx || !slot->dev.cpu_ctx || !slot->input.ctx || !slot->dev.ctx) {
+    if (!slot->dev.cpu_ctx || !slot->dev.ctx) {
         event_trb.field[2] = COMP_CODE(COMP_TRB_ERROR);
         goto out;
     }
 
-    /* fetch input ctx */
-    ret = ls_pcie_vusb_read_remote_mem(vusb, (phys_addr_t)(slot->input.cpu_ctx), (phys_addr_t)(slot->input.dma),
-				     sizeof(struct xhci_input_ctx));
-    if (ret) {
-        event_trb.field[2] = COMP_CODE(COMP_USB_TRANSACTION_ERROR);
-        goto out;
-    }
-    /* show input ctx */
-    printk("config_ep_handler add_flags = %d, drop_flags = %d, dev_info = %x, dev_info2 = %x, tt_info = %x, dev_state = %x slot_id = %d\n", 
-                                            slot->input.ctx->control_ctx.add_flags,
-                                            slot->input.ctx->control_ctx.drop_flags,
-                                            slot->input.ctx->slot_ctx.dev_info, 
-                                            slot->input.ctx->slot_ctx.dev_info2,
-                                            slot->input.ctx->slot_ctx.tt_info,
-                                            slot->input.ctx->slot_ctx.dev_state,
-                                            slot_id);
-    printk("slot->state == %d, dc = %d, slot_id = %d\n", slot->state, dc, slot_id);
+    /*
+     * DC = 0 references an Input Context. DC = 1 ignores the Input Context
+     * Pointer entirely (4.6.6).
+     */
+    if (!dc) {
+        slot->input.cpu_ctx = trb->field[0] | ((uint64_t)trb->field[1] << 32);
+        if (!slot->input.cpu_ctx) {
+            event_trb.field[2] = COMP_CODE(COMP_PARAMETER_ERROR);
+            goto out;
+        }
 
-    if (slot->vusb) {
-        if (slot->state == SLOT_STATE_ADDRESSED 
-            || slot->state == SLOT_STATE_CONFIGURED) {
-            if (!dc) {
-                ret = ls_pcie_vusb_config_ep(slot);
-            } else {
-                ret = ls_pcie_vusb_deconfig_ep(slot);
-                printk("deconfig xhci!!!!!!!!!\n");
-            }
-            event_trb.field[2] = ret ? COMP_CODE(COMP_CONTEXT_STATE_ERROR) : COMP_CODE(COMP_SUCCESS);
-        } else {
-            event_trb.field[2] = COMP_CODE(COMP_CONTEXT_STATE_ERROR);
+        if (!slot->input.ctx) {
+            event_trb.field[2] = COMP_CODE(COMP_TRB_ERROR);
+            goto out;
+        }
+
+        ret = ls_pcie_vusb_read_remote_mem(vusb,
+                                           (phys_addr_t)slot->input.cpu_ctx,
+                                           (phys_addr_t)slot->input.dma,
+                                           sizeof(struct xhci_input_ctx));
+        if (ret) {
+            event_trb.field[2] = COMP_CODE(COMP_USB_TRANSACTION_ERROR);
+            goto out;
         }
     }
-    else {
-        event_trb.field[2] = COMP_CODE(COMP_SLOT_NOT_ENABLED_ERROR);
+
+    if (slot->state != SLOT_STATE_ADDRESSED &&
+        slot->state != SLOT_STATE_CONFIGURED) {
+        event_trb.field[2] = COMP_CODE(COMP_CONTEXT_STATE_ERROR);
+        goto out;
     }
 
-    if (event_trb.field[2] == COMP_CODE(COMP_SUCCESS)) {
-        ret = ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)slot->dev.cpu_ctx, (phys_addr_t)slot->dev.dma,  sizeof (struct xhci_device_ctx));
-        if (ret)
-            event_trb.field[2] = COMP_CODE(COMP_USB_TRANSACTION_ERROR);
+    if (dc) {
+        code = ls_pcie_vusb_deconfig_ep(slot);
+    } else {
+        code = ls_pcie_vusb_config_ep(slot);
     }
+
+    if (code == COMP_SUCCESS) {
+        ret = ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)slot->dev.cpu_ctx,
+                                            (phys_addr_t)slot->dev.dma,
+                                            sizeof(struct xhci_device_ctx));
+        if (ret)
+            code = COMP_USB_TRANSACTION_ERROR;
+    }
+
+    event_trb.field[2] = COMP_CODE(code);
 
 out:
-    /* port event */
     event_trb.field[0] = vusb->crcr.deq_addr & ~(0xf);
     event_trb.field[1] = 0;
     event_trb.field[3] = XHCI_SLOT(slot_id) | XHCI_TRB_TYPE(TRB_COMPLETION);
@@ -2206,96 +2218,70 @@ out:
 
 static int stop_ring_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
 {
-    /*
-        If the TR Dequeue Pointer references an Event Data TRB when a TD is stopped,
-        the xHC shall execute it before generating the Command Completion Event, by
-        generating an Event Data Transfer Event if the IOC flag was set and advancing to
-        the next TRB
-
-        the xHC shall write the final value of the endpoint’s Dequeue Pointer to the TR Dequeue 
-        Pointer field and CCS flag to the DCS field of the Output Endpoint Context
-        or Stream Context associated with the stopped Transfer Ring.
-
-        If the Stop Endpoint Command interrupted the execution of a TD, then insert a Transfer Event on the Event Ring and initialize the following fields
-    */
-
-    /* if ep is running */
     int slot_id = XHCI_SLOT_GET(trb->field[3]);
     uint8_t ep_index = XHCI_TRB_EP(trb->field[3]) - 1;
-    struct xhci_trb event_trb;
-    struct ls_pcie_vusb_slot *slot = &vusb->slot[slot_id];
+    struct ls_pcie_vusb_slot *slot;
+    struct xhci_trb event_trb = {0};
+    enum xhci_comp_code code = COMP_SUCCESS;
+    int ret;
 
-    /* 如果设备移除，这个 xhci 驱动会下发这个命令给 xhci 控制器，
-        如果 ep ring 正在执行传输，这里要看怎么处理, 暂时先这样 */
-
-    /*
-        If the Stop Endpoint Command interrupted the execution of a TD, then insert a
-        Transfer Event on the Event Ring and initialize the following fields:
-            • TRB Type = Transfer Event.
-            • Slot ID = The value of the command’s Slot ID.
-            • Endpoint ID = The value of the command’s Endpoint ID.
-            • If the TRB referenced by the TR Dequeue Pointer is an Event Data TRB:
-            • ED = ‘1’.
-            • Parameter Component (TRB Pointer) = 64 bits of Event Data TRB Parameter
-                component.
-            • Length = The value of the Event Data Transfer Length Accumulator (EDTLA).
-                Refer to section 4.11.5.2 for a description of EDTLA.
-        • else // The the TRB referenced by the TR Dequeue Pointer is not an Event Data TRB
-            • ED = ‘0’.
-            • TRB Pointer = The address of the TRB interrupted by the command.
-            • Length = The number of bytes remaining to be moved for the interrupted TRB.
-            • Completion Code = Stopped (refer to Table 6-85).
-            • Clear all other fields of the event TRB to ‘0’.
-            • Cycle bit = Event Ring’s PCS flag.
-            
-    */
-    if (slot->state != SLOT_STATE_DISABLE)
-    {
-        if (slot->ep[ep_index].state == EP_STATE_RUNNING)
-        {
-            /*
-                • Stop the USB activity for the pipe as described above.
-                • Stop the Transfer Ring activity for the pipe as described above.
-                • Write Dequeue Pointer value to the Output Endpoint or Stream Context TR Dequeue Pointer field.
-                • Write CCS value to the Output Endpoint or Stream Context Dequeue Cycle State (DCS) field.
-                • Removed the endpoint from the xHC’s Pipe Schedule.
-                • Set the Endpoint State (EP State) field to Stopped.
-                • Completion Code = Success
-            */
-            spin_lock(&slot->ep[ep_index].lock);
-            /* remove all tokens */
-            while (!list_empty(&slot->ep[ep_index].token_list)) {
-                struct ls_pcie_vusb_ep_token *token = list_first_entry(&slot->ep[ep_index].token_list, struct ls_pcie_vusb_ep_token, node);
-                list_del(&token->node);
-                kfree(token);
-            }
-            spin_unlock(&slot->ep[ep_index].lock);
-
-            slot->dev.ctx->ep_ctx[ep_index].deq = slot->ep[ep_index].ep_ring.deq_addr | slot->ep[ep_index].ep_ring.ccs;
-            slot->dev.ctx->ep_ctx[ep_index].ep_info &= ~EP_STATE_MASK;
-            slot->dev.ctx->ep_ctx[ep_index].ep_info |= EP_STATE_STOPPED;
-            event_trb.field[2] = COMP_CODE(COMP_SUCCESS);
-        }
-        else
-        {
-            event_trb.field[2] = COMP_CODE(COMP_CONTEXT_STATE_ERROR);
-        }
-    }
-    else
-    {
-        event_trb.field[2] = COMP_CODE(COMP_SLOT_NOT_ENABLED_ERROR);
-    }
-
-    if (event_trb.field[2] == COMP_CODE(COMP_SUCCESS))
-    {
-        /* update output ctx */
-        ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)slot->dev.cpu_ctx, (phys_addr_t)slot->dev.dma, sizeof (struct xhci_device_ctx));
-    }
-
-    /* port event */
-    event_trb.field[0] = vusb->crcr.deq_addr & ~(0xf);
+    event_trb.field[0] = vusb->crcr.deq_addr & ~0xf;
     event_trb.field[1] = 0;
     event_trb.field[3] = XHCI_SLOT(slot_id) | XHCI_TRB_TYPE(TRB_COMPLETION);
+
+    if (slot_id < 1 || slot_id >= ARRAY_SIZE(vusb->slot)) {
+        code = COMP_SLOT_NOT_ENABLED_ERROR;
+        goto out;
+    }
+
+    slot = &vusb->slot[slot_id];
+
+    if (!slot->vusb) {
+        code = COMP_SLOT_NOT_ENABLED_ERROR;
+        goto out;
+    }
+
+    if (ep_index >= ARRAY_SIZE(slot->ep)) {
+        code = COMP_CONTEXT_STATE_ERROR;
+        goto out;
+    }
+
+    if (slot->state != SLOT_STATE_DEFAULT &&
+        slot->state != SLOT_STATE_ADDRESSED &&
+        slot->state != SLOT_STATE_CONFIGURED) {
+        code = COMP_CONTEXT_STATE_ERROR;
+        goto out;
+    }
+
+    if (!slot->dev.ctx || !slot->dev.cpu_ctx) {
+        code = COMP_TRB_ERROR;
+        goto out;
+    }
+
+    if (slot->ep[ep_index].state != EP_STATE_RUNNING) {
+        code = COMP_CONTEXT_STATE_ERROR;
+    } else {
+        flush_work(&slot->work);
+        ls_pcie_vusb_ep_clear_tokens(slot, ep_index);
+        flush_work(&slot->complete_work);
+    }
+
+    /* Write final Dequeue Pointer + DCS, and set EP State to Stopped. */
+    slot->dev.ctx->ep_ctx[ep_index].deq =
+        slot->ep[ep_index].ep_ring.deq_addr | slot->ep[ep_index].ep_ring.ccs;
+    slot->dev.ctx->ep_ctx[ep_index].ep_info &= ~EP_STATE_MASK;
+    slot->dev.ctx->ep_ctx[ep_index].ep_info |= EP_STATE_STOPPED;
+    slot->ep[ep_index].state = EP_STATE_STOPPED;
+
+    ret = ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)slot->dev.cpu_ctx,
+                                        (phys_addr_t)slot->dev.dma,
+                                        sizeof(struct xhci_device_ctx));
+    if (ret) {
+        code = COMP_USB_TRANSACTION_ERROR;
+    }
+
+out:
+    event_trb.field[2] = COMP_CODE(code);
     ls_pcie_vusb_post_event(vusb, &event_trb);
 
     return 0;
@@ -2303,48 +2289,63 @@ static int stop_ring_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
 
 static int reset_ep_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
 {
-    /* 处理 device halt 导致 xhci 驱动发 reset ep command */
     int slot_id = XHCI_SLOT_GET(trb->field[3]);
     uint8_t ep_index = XHCI_TRB_EP(trb->field[3]) - 1;
     struct xhci_trb event_trb = {0};
-    struct ls_pcie_vusb_slot *slot = &vusb->slot[slot_id];
+    struct ls_pcie_vusb_slot *slot;
+    enum xhci_comp_code code = COMP_SUCCESS;
+    int ret;
 
-    printk("reset_ep_handler slot_id = %d, ep_index = %d\n", slot_id, ep_index);
+    event_trb.field[0] = vusb->crcr.deq_addr & ~0xf;
+    event_trb.field[1] = 0;
+    event_trb.field[3] = XHCI_SLOT(slot_id) | XHCI_TRB_TYPE(TRB_COMPLETION);
 
-    if (slot->state == SLOT_STATE_DISABLE) {
-        event_trb.field[2] = COMP_CODE(COMP_SLOT_NOT_ENABLED_ERROR);
+    if (slot_id < 1 || slot_id >= ARRAY_SIZE(vusb->slot)) {
+        code = COMP_SLOT_NOT_ENABLED_ERROR;
         goto out;
     }
 
-    if (slot->state == SLOT_STATE_ENABLE || slot->ep[ep_index].state != EP_STATE_HALTED) {
-        event_trb.field[2] = COMP_CODE(COMP_CONTEXT_STATE_ERROR);
+    slot = &vusb->slot[slot_id];
+
+    if (!slot->vusb) {
+        code = COMP_SLOT_NOT_ENABLED_ERROR;
         goto out;
     }
 
-    spin_lock(&slot->ep[ep_index].lock);
-    while (!list_empty(&slot->ep[ep_index].token_list)) {
-        struct ls_pcie_vusb_ep_token *token = list_first_entry(&slot->ep[ep_index].token_list, struct ls_pcie_vusb_ep_token, node);
-        list_del(&token->node);
-        kfree(token);
+    if (ep_index >= ARRAY_SIZE(slot->ep)) {
+        code = COMP_CONTEXT_STATE_ERROR;
+        goto out;
     }
-    spin_unlock(&slot->ep[ep_index].lock);
 
-    /*
-     * Reset Endpoint clears halt/error and transitions endpoint to Stopped.
-     * Software may then issue Set TR Dequeue Pointer before restarting ring.
-     */
+    if (slot->state != SLOT_STATE_DEFAULT &&
+        slot->state != SLOT_STATE_ADDRESSED &&
+        slot->state != SLOT_STATE_CONFIGURED) {
+        code = COMP_CONTEXT_STATE_ERROR;
+        goto out;
+    }
+
+    if (slot->ep[ep_index].state != EP_STATE_HALTED) {
+        code = COMP_CONTEXT_STATE_ERROR;
+        goto out;
+    }
+
+    if (!slot->dev.ctx || !slot->dev.cpu_ctx) {
+        code = COMP_TRB_ERROR;
+        goto out;
+    }
+
     slot->dev.ctx->ep_ctx[ep_index].ep_info &= ~EP_STATE_MASK;
     slot->dev.ctx->ep_ctx[ep_index].ep_info |= EP_STATE_STOPPED;
     slot->ep[ep_index].state = EP_STATE_STOPPED;
-    slot->dev.ctx->ep_ctx[ep_index].deq = slot->ep[ep_index].ep_ring.deq_addr | slot->ep[ep_index].ep_ring.ccs;
 
-    ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)slot->dev.cpu_ctx, (phys_addr_t)slot->dev.dma, sizeof(struct xhci_device_ctx));
-    event_trb.field[2] = COMP_CODE(COMP_SUCCESS);
+    ret = ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)slot->dev.cpu_ctx,
+                                        (phys_addr_t)slot->dev.dma,
+                                        sizeof(struct xhci_device_ctx));
+    if (ret)
+        code = COMP_USB_TRANSACTION_ERROR;
 
 out:
-    event_trb.field[0] = vusb->crcr.deq_addr & ~(0xf);
-    event_trb.field[1] = 0;
-    event_trb.field[3] = XHCI_SLOT(slot_id) | XHCI_TRB_TYPE(TRB_COMPLETION);
+    event_trb.field[2] = COMP_CODE(code);
     ls_pcie_vusb_post_event(vusb, &event_trb);
     return 0;
 }
@@ -2353,7 +2354,7 @@ static int set_deq_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
 {
     int slot_id = XHCI_SLOT_GET(trb->field[3]);
     uint8_t ep_index = XHCI_TRB_EP(trb->field[3]) - 1;
-    uint16_t stream_id = trb->field[2] & 0xffff;
+    uint16_t stream_id = (trb->field[2] >> 16) & 0xffff;
     struct xhci_trb event_trb = {0};
     struct ls_pcie_vusb_slot *slot;
     uint64_t deq;
@@ -2372,18 +2373,30 @@ static int set_deq_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
     }
     slot = &vusb->slot[slot_id];
 
-    if (slot->state == SLOT_STATE_DISABLE) {
+    if (!slot->vusb) {
         event_trb.field[2] = COMP_CODE(COMP_SLOT_NOT_ENABLED_ERROR);
         goto out;
     }
 
-    if (slot->state == SLOT_STATE_ENABLE) {
+    if (ep_index >= ARRAY_SIZE(slot->ep)) {
+        event_trb.field[2] = COMP_CODE(COMP_CONTEXT_STATE_ERROR);
+        goto out;
+    }
+
+    if (slot->state != SLOT_STATE_DEFAULT &&
+        slot->state != SLOT_STATE_ADDRESSED &&
+        slot->state != SLOT_STATE_CONFIGURED) {
         event_trb.field[2] = COMP_CODE(COMP_CONTEXT_STATE_ERROR);
         goto out;
     }
 
     if (slot->ep[ep_index].state != EP_STATE_STOPPED && slot->ep[ep_index].state != EP_STATE_ERROR) {
         event_trb.field[2] = COMP_CODE(COMP_CONTEXT_STATE_ERROR);
+        goto out;
+    }
+
+    if (!slot->dev.ctx || !slot->dev.cpu_ctx) {
+        event_trb.field[2] = COMP_CODE(COMP_TRB_ERROR);
         goto out;
     }
 
@@ -2396,22 +2409,17 @@ static int set_deq_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
     deq = ((uint64_t)trb->field[1] << 32) | trb->field[0];
     dcs = deq & 0x1;
     deq_addr = deq & ~(0xfULL);
-    if (!deq_addr || (deq_addr & 0xf)) {
+    if (!deq_addr) {
         event_trb.field[2] = COMP_CODE(COMP_PARAMETER_ERROR);
         goto out;
     }
 
     /* Drop cached tokens referencing old ring state */
-    ls_pcie_vusb_ep_clear_tokens(&slot->ep[ep_index]);
+    ls_pcie_vusb_ep_clear_tokens(slot, ep_index);
 
     slot->ep[ep_index].ep_ring.deq_addr = deq_addr;
     slot->ep[ep_index].ep_ring.ccs = dcs;
-    if (slot->dev.ctx) {
-        slot->dev.ctx->ep_ctx[ep_index].deq = deq_addr | dcs;
-    } else {
-        event_trb.field[2] = COMP_CODE(COMP_TRB_ERROR);
-        goto out;
-    }
+    slot->dev.ctx->ep_ctx[ep_index].deq = deq_addr | dcs;
 
     ret = ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)slot->dev.cpu_ctx,
                                         (phys_addr_t)slot->dev.dma,
@@ -2428,15 +2436,115 @@ out:
     return 0;
 }
 
-static struct ls_pcie_cmd_handler cmd_handler[] = {
+static int noop_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
+{
+    struct xhci_trb event_trb = {0};
+
+    event_trb.field[0] = vusb->crcr.deq_addr & ~0xf;
+    event_trb.field[1] = 0;
+    event_trb.field[2] = COMP_CODE(COMP_SUCCESS);
+    event_trb.field[3] = XHCI_TRB_TYPE(TRB_COMPLETION);
+
+    ls_pcie_vusb_post_event(vusb, &event_trb);
+    return 0;
+}
+
+static int eval_context_handler(struct ls_pcie_vusb *vusb, struct xhci_trb *trb)
+{
+    int slot_id = XHCI_SLOT_GET(trb->field[3]);
+    struct ls_pcie_vusb_slot *slot;
+    struct xhci_trb event_trb = {0};
+    enum xhci_comp_code code = COMP_SUCCESS;
+    uint32_t add_flags;
+    uint32_t drop_flags;
+    int i;
+    int ret;
+
+    event_trb.field[0] = vusb->crcr.deq_addr & ~0xf;
+    event_trb.field[1] = 0;
+    event_trb.field[3] = XHCI_SLOT(slot_id) | XHCI_TRB_TYPE(TRB_COMPLETION);
+
+    if (slot_id < 1 || slot_id >= ARRAY_SIZE(vusb->slot)) {
+        code = COMP_SLOT_NOT_ENABLED_ERROR;
+        goto out;
+    }
+
+    slot = &vusb->slot[slot_id];
+
+    if (!slot->vusb) {
+        code = COMP_SLOT_NOT_ENABLED_ERROR;
+        goto out;
+    }
+
+    if (slot->state != SLOT_STATE_DEFAULT &&
+        slot->state != SLOT_STATE_ADDRESSED &&
+        slot->state != SLOT_STATE_CONFIGURED) {
+        code = COMP_CONTEXT_STATE_ERROR;
+        goto out;
+    }
+
+    if (!slot->dev.ctx || !slot->dev.cpu_ctx || !slot->input.ctx) {
+        code = COMP_TRB_ERROR;
+        goto out;
+    }
+
+    slot->input.cpu_ctx = trb->field[0] | ((uint64_t)trb->field[1] << 32);
+    if (!slot->input.cpu_ctx) {
+        code = COMP_PARAMETER_ERROR;
+        goto out;
+    }
+
+    ret = ls_pcie_vusb_read_remote_mem(vusb, (phys_addr_t)slot->input.cpu_ctx,
+                                       (phys_addr_t)slot->input.dma,
+                                       sizeof(struct xhci_input_ctx));
+    if (ret) {
+        code = COMP_USB_TRANSACTION_ERROR;
+        goto out;
+    }
+
+    add_flags = slot->input.ctx->control_ctx.add_flags;
+    drop_flags = slot->input.ctx->control_ctx.drop_flags;
+
+    /* Evaluate Context: all Drop Context flags shall be cleared to 0. */
+    if (drop_flags) {
+        code = COMP_PARAMETER_ERROR;
+        goto out;
+    }
+
+    /* Update only the contexts identified by Add Context flags. */
+    if (add_flags & BIT(0))
+        slot->dev.ctx->slot_ctx = slot->input.ctx->slot_ctx;
+
+    for (i = 0; i < ARRAY_SIZE(slot->dev.ctx->ep_ctx); i++) {
+        uint32_t flag = BIT(i + 1);
+
+        if (add_flags & flag)
+            slot->dev.ctx->ep_ctx[i] = slot->input.ctx->ep_ctx[i];
+    }
+
+    ret = ls_pcie_vusb_write_remote_mem(vusb, (phys_addr_t)slot->dev.cpu_ctx,
+                                        (phys_addr_t)slot->dev.dma,
+                                        sizeof(struct xhci_device_ctx));
+    if (ret)
+        code = COMP_USB_TRANSACTION_ERROR;
+
+out:
+    event_trb.field[2] = COMP_CODE(code);
+    ls_pcie_vusb_post_event(vusb, &event_trb);
+    return 0;
+}
+
+static const struct ls_pcie_cmd_handler cmd_handler[] = {
     {TRB_ENABLE_SLOT, enable_slot_handler},
     {TRB_DISABLE_SLOT, disable_slot_handler},
     {TRB_ADDR_DEV, addr_dev_handler},
     {TRB_RESET_DEV, reset_dev_handler},
     {TRB_CONFIG_EP, config_ep_handler},
+    {TRB_EVAL_CONTEXT, eval_context_handler},
     {TRB_STOP_RING, stop_ring_handler},
     {TRB_RESET_EP, reset_ep_handler},
     {TRB_SET_DEQ, set_deq_handler},
+    {TRB_CMD_NOOP, noop_handler},
 };
 
 static int ls_pcie_vusb_cmd_handle(struct ls_pcie_vusb *vusb)
@@ -2445,7 +2553,6 @@ static int ls_pcie_vusb_cmd_handle(struct ls_pcie_vusb *vusb)
 
     while (1)
     {
-        /* read remote mem */
         ls_pcie_vusb_read_remote_mem(vusb, vusb->crcr.deq_addr, 
                                     (phys_addr_t)vusb->crcr.trb_dma, 
                                     sizeof(struct xhci_trb));
@@ -2461,25 +2568,36 @@ static int ls_pcie_vusb_cmd_handle(struct ls_pcie_vusb *vusb)
         {
             if (control & TRB_TC)
                 vusb->crcr.ccs ^= 1;
-            printk("cmd ring next segment\n");
             vusb->crcr.deq_addr = (uint64_t)trb->field[1] << 32 | (trb->field[0] & ~(0xf));
             continue; 
         }
 
         /* process command */
         int ret = -1;
-        for (int i = 0; i < ARRAY_SIZE(cmd_handler); i++)
-        {
-            if (cmd_handler[i].type == type)
-            {
+        bool handled = false;
+
+        for (int i = 0; i < ARRAY_SIZE(cmd_handler); i++) {
+            if (cmd_handler[i].type == type) {
+                printk("cmd_handler: type %d, slot %d, ep %d\n", type,
+                       XHCI_SLOT_GET(control), (control >> 16) & 0x1f);
                 if (cmd_handler[i].handler)
                     ret = cmd_handler[i].handler(vusb, trb);
+                handled = true;
                 break;
             }
         }
 
-        if (ret != 0)
+        if (!handled) {
+            struct xhci_trb event_trb = {0};
+
+            event_trb.field[0] = vusb->crcr.deq_addr & ~0xf;
+            event_trb.field[1] = 0;
+            event_trb.field[2] = COMP_CODE(COMP_TRB_ERROR);
+            event_trb.field[3] = XHCI_TRB_TYPE(TRB_COMPLETION);
+            ls_pcie_vusb_post_event(vusb, &event_trb);
+        } else if (ret != 0) {
             printk("CMD handle failed: type %d, ret %d\n", type, ret);
+        }
 
         /* update deq point */
         vusb->crcr.deq_addr += sizeof(struct xhci_trb);
@@ -2506,13 +2624,12 @@ static int normal_trb_ep_handler(struct ls_pcie_vusb_slot *slot, struct xhci_trb
 
     token->trb = *trb;
     token->deq_addr = slot->ep[ep_num].ep_ring.deq_addr;
-    printk("slot: %d, normal trb, ep: %d, 0x%x 0x%x\n", slot_id, ep_num, trb->field[2], trb->field[3]);
     /* insert token */
-    spin_lock(&slot->ep[ep_num].lock);
+    spin_lock(&slot->lock);
     list_add_tail(&token->node, &slot->ep[ep_num].token_list);
-    spin_unlock(&slot->ep[ep_num].lock);
+    spin_unlock(&slot->lock);
     /* schedule work */
-    schedule_work(&slot->work);
+    queue_work(slot->vusb->slot_wq, &slot->work);
 
     return 0;
 }
@@ -2539,7 +2656,6 @@ static int status_stage_trb_ep_handler(struct ls_pcie_vusb_slot *slot, struct xh
 {
     slot->status.trb = *trb;
     slot->status.ep_deq = slot->ep[ep_num].ep_ring.deq_addr & ~(0xf);
-    /* notify upper layer */
     vusb_submit_setup(slot->port->vdev, (uint8_t *)&slot->setup.trb, slot->address);
 
     return 0;
@@ -2547,17 +2663,15 @@ static int status_stage_trb_ep_handler(struct ls_pcie_vusb_slot *slot, struct xh
 
 static int isoch_trb_ep_handler(struct ls_pcie_vusb_slot *slot, struct xhci_trb *trb, uint8_t slot_id, uint8_t ep_num)
 {
-    printk("isoch_trb_ep_handler!!\n");
     return 0;
 }
 
 static int noop_trb_ep_handler(struct ls_pcie_vusb_slot *slot, struct xhci_trb *trb, uint8_t slot_id, uint8_t ep_num)
 {
-    printk("noop_trb_ep_handler!!\n");
     return 0;
 }
 
-static struct ls_pcie_ep_handler ep_handler[] = {
+static const struct ls_pcie_ep_handler ep_handler[] = {
     {TRB_NORMAL, normal_trb_ep_handler},
     {TRB_SETUP, setup_stage_trb_ep_handler},
     {TRB_DATA, data_stage_trb_ep_handler},
@@ -2576,10 +2690,12 @@ static int ls_pcie_vusb_ep_handle(struct ls_pcie_vusb *vusb, uint8_t slot_id, ui
     if (ep_index >= 31 || !slot->dev.ctx)
         return -EINVAL;
 
-    /*
-     * After Reset Endpoint + Set TR Dequeue Pointer, software rings doorbell to
-     * restart the endpoint. Transition STOPPED -> RUNNING at this point.
-     */
+    if (slot->state == SLOT_STATE_DISABLE)
+        return -EINVAL;
+
+    if (ep->state == EP_STATE_HALTED || ep->state == EP_STATE_DISABLE)
+        return 0;
+
     if (ep->state == EP_STATE_STOPPED) {
         slot->dev.ctx->ep_ctx[ep_index].ep_info &= ~EP_STATE_MASK;
         slot->dev.ctx->ep_ctx[ep_index].ep_info |= EP_STATE_RUNNING;
@@ -2606,7 +2722,6 @@ static int ls_pcie_vusb_ep_handle(struct ls_pcie_vusb *vusb, uint8_t slot_id, ui
         {
             if (control & TRB_TC)
                 ep->ep_ring.ccs ^= 1;
-            printk("ep ring next segment\n");
             ep->ep_ring.deq_addr = (uint64_t)trb->field[1] << 32 | (trb->field[0] & ~(0xf));
             continue; 
         }
@@ -2616,6 +2731,7 @@ static int ls_pcie_vusb_ep_handle(struct ls_pcie_vusb *vusb, uint8_t slot_id, ui
         {
             if (ep_handler[i].type == type)
             {
+                printk("ep_handler: type %d, slot %d, ep %d\n", type, slot_id, ep_index);
                 if (ep_handler[i].handler)
                     ret = ep_handler[i].handler(slot, trb, slot_id, ep_index);
                 break;
@@ -2636,12 +2752,11 @@ static int db_reg_write(struct pcie_vusb_reg_info *reg_info, uint32_t reg, uint3
     unsigned int idx;
 
     if (reg < reg_info->addr ||
-	    reg >= reg_info->addr + reg_info->size)
+        reg >= (reg_info->addr + reg_info->size))
         return -EINVAL;
 
     idx = (reg - reg_info->addr) / sizeof(uint32_t);
 
-    /* xHCI: doorbell 0 = command ring, 1..N = device slots */
     if (idx == 0)
         ls_pcie_vusb_cmd_handle(reg_info->vusb);
     else if (idx < ARRAY_SIZE(reg_info->vusb->slot))
@@ -2666,13 +2781,11 @@ static struct pcie_vusb_reg_info db_reg = {
 
 static int et_reg_write(struct pcie_vusb_reg_info *reg_info, uint32_t reg, uint32_t data)
 {
-    printk("et_reg_write reg = 0x%x, data = %x\n", reg, data);
     return 0;
 }
 
 static int et_reg_read(struct pcie_vusb_reg_info *reg_info, uint32_t reg)
 {
-    printk("et_reg_read reg = 0x%x\n", reg);
     return 0;
 }
 
@@ -2684,24 +2797,22 @@ static struct pcie_vusb_reg_info et_reg = {
     .read_reg = et_reg_read
 };
 
-
 static int ls_pcie_vusb_port_update(struct ls_pcie_vusb *vusb, uint8_t port, int attach)
 {
     struct xhci_op_regs *op = vusb->base + LS_PCOE_VUSB_XHCI_OP_OFFSET + LS_PCIE_VUSB_CPU_WR_OFFSET;
     uint32_t old_portsc;
-    unsigned long flags;
 
     if (!vusb || port >= ARRAY_SIZE(vusb->port))
         return -EINVAL;
 
-    spin_lock_irqsave(&vusb->port[port].lock, flags);
+    spin_lock(&vusb->port[port].lock);
     old_portsc = vusb->port[port].portsc;
     vusb->port[port].portsc &= ~(PORTSC_CCS | PORTSC_PED |
                                  (PORTSC_PLS_MASK << PORTSC_PLS_SHIFT));
     vusb->port[port].portsc |= PORTSC_PP;
 
     if (attach) {
-        vusb->port[port].portsc |= PORTSC_SPEED_HIGH | PORTSC_CCS;
+        vusb->port[port].portsc |= PORTSC_CCS;
         vusb->port[port].portsc |= (PLS_POLLING << PORTSC_PLS_SHIFT);
     } else {
         vusb->port[port].portsc |= (PLS_RX_DETECT << PORTSC_PLS_SHIFT);
@@ -2713,38 +2824,35 @@ static int ls_pcie_vusb_port_update(struct ls_pcie_vusb *vusb, uint8_t port, int
         vusb->port[port].portsc |= PORTSC_PEC;
 
     op->port[port].portsc = vusb->port[port].portsc;
-    spin_unlock_irqrestore(&vusb->port[port].lock, flags);
+
+    if ((vusb->port[port].portsc & ~old_portsc) & (PORTSC_CSC | PORTSC_PEC)) {
+        vusb->status |= USBSTS_PCD;
+        op->status = vusb->status;
+    }
+    spin_unlock(&vusb->port[port].lock);
 
     return 0;
 }
 
-static void ls_pcie_vusb_port_flush_slot(struct ls_pcie_vusb_slot *slot)
+static void ls_pcie_vusb_flush_slot(struct ls_pcie_vusb_slot *slot, int status)
 {
-    int i;
-
-    for (i = 0; i < ARRAY_SIZE(slot->ep); i++) {
+    for (int i = 0; i < ARRAY_SIZE(slot->ep); i++) {
         struct ls_pcie_vusb_ep *ep = &slot->ep[i];
-        unsigned long flags;
+        struct ls_pcie_vusb_ep_req *req, *tmp;
 
-        spin_lock_irqsave(&ep->lock, flags);
-        while (!list_empty(&ep->token_list)) {
-            struct ls_pcie_vusb_ep_token *token;
-            token = list_first_entry(&ep->token_list, struct ls_pcie_vusb_ep_token, node);
-            list_del(&token->node);
-            kfree(token);
-        }
-        while (!list_empty(&ep->ep_req)) {
-            struct ls_pcie_vusb_ep_req *req;
-            req = list_first_entry(&ep->ep_req, struct ls_pcie_vusb_ep_req, node);
-            list_del(&req->node);
-            atomic_set(&req->cancelled, 1);
+        ls_pcie_vusb_ep_clear_tokens(slot, i);
+
+        spin_lock(&slot->lock);
+        list_for_each_entry_safe(req, tmp, &ep->ep_req, node) {
+            list_del_init(&req->node);
             req->actual = 0;
-            vusb_ep_req_get(req);
-            vusb_submit_ep_req_complete(req);
+            req->status = status;
+            list_add_tail(&req->node, &slot->complete_list);
         }
-        ep->state = EP_STATE_DISABLE;
-        spin_unlock_irqrestore(&ep->lock, flags);
+        spin_unlock(&slot->lock);
     }
+
+    queue_work(slot->vusb->slot_wq, &slot->complete_work);
 }
 
 static int ls_pcie_vusb_dev_attach(struct ls_pcie_vusb *vusb, uint8_t port)
@@ -2789,7 +2897,9 @@ static int ls_pcie_vusb_dev_detach(struct ls_pcie_vusb *vusb, uint8_t port)
         struct ls_pcie_vusb_slot *slot = &vusb->slot[i];
         if (slot->vusb != vusb || slot->port != &vusb->port[port])
             continue;
-        ls_pcie_vusb_port_flush_slot(slot);
+        flush_work(&slot->work);
+        ls_pcie_vusb_flush_slot(slot, -ECONNRESET);
+        flush_work(&slot->complete_work);
     }
 
     trb.field[0] = (port + 1) << 24;
@@ -2838,15 +2948,13 @@ static irqreturn_t ls_pcie_vusb_irq(int irq, void *arg)
         struct ls_pcie_vusb_event event;
         event.addr.raw = reg->rxfifo.addr;
         event.data = reg->rxfifo.data;
-        kfifo_put(&vusb->fifo, event);
+        if (!kfifo_put(&vusb->fifo, event))
+            dev_err(&vusb->pdev->dev, "kfifo full, drop event addr=0x%x data=0x%x\n", event.addr.raw, event.data);
     }
-
-    if (event_num)
-        wake_up(&vusb->wq);
 
     reg->ctrl.data_int_clr = 1;
 
-    return IRQ_HANDLED;
+    return IRQ_WAKE_THREAD;
 }
 
 static int pcie_vusb_event_dispatch(struct ls_pcie_vusb *vusb, struct ls_pcie_vusb_event *event)
@@ -2866,41 +2974,30 @@ static int pcie_vusb_event_dispatch(struct ls_pcie_vusb *vusb, struct ls_pcie_vu
     return 0;
 }
 
-static int pcie_vusb_thread(void *data)
+static irqreturn_t ls_pcie_vusb_irq_thread(int irq, void *arg)
 {
-    struct ls_pcie_vusb *vusb = data;
+    struct ls_pcie_vusb *vusb = arg;
     struct ls_pcie_vusb_event event;
-    while (!kthread_should_stop()) {
-         /* wakeup by kfifo is not empty or thread should stop */
-        wait_event_interruptible(
-            vusb->wq,
-            !kfifo_is_empty(&vusb->fifo) ||
-            kthread_should_stop()
-        );
 
-        if (kthread_should_stop())
-            break;
+    while (kfifo_get(&vusb->fifo, &event))
+        pcie_vusb_event_dispatch(vusb, &event);
 
-        while (kfifo_get(&vusb->fifo, &event)) {
-            pcie_vusb_event_dispatch(vusb, &event);
-        }
-    }
-    return 0;
+    return IRQ_HANDLED;
 }
 
 static int pcie_vusb_reg_init(void __iomem *base)
 {
-    pcie_vusb_cap_reg_init(base + LS_PCOE_VUSB_XHCI_CAP_OFFSET);
-    pcie_vusb_ext_reg_init(base + LS_PCOE_VUSB_XHCI_ET_OFFSET);
-    pcie_vusb_op_reg_init(base + LS_PCOE_VUSB_XHCI_OP_OFFSET);
-    pcie_vusb_rt_reg_init(base + LS_PCOE_VUSB_XHCI_RT_OFFSET);
+    pcie_vusb_cap_reg_init(base + LS_PCOE_VUSB_XHCI_CAP_OFFSET + LS_PCIE_VUSB_CPU_WR_OFFSET);
+    pcie_vusb_ext_reg_init(base + LS_PCOE_VUSB_XHCI_ET_OFFSET + LS_PCIE_VUSB_CPU_WR_OFFSET);
+    pcie_vusb_op_reg_init(base + LS_PCOE_VUSB_XHCI_OP_OFFSET + LS_PCIE_VUSB_CPU_WR_OFFSET);
+    pcie_vusb_rt_reg_init(base + LS_PCOE_VUSB_XHCI_RT_OFFSET + LS_PCIE_VUSB_CPU_WR_OFFSET);
 
     return 0;
 }
 
 static int pcie_vusb_ops_init(struct ls_pcie_vusb *vusb)
 {
-    cap_reg.base = vusb->base;
+    cap_reg.base = (char *)vusb->base + LS_PCOE_VUSB_XHCI_CAP_OFFSET + LS_PCIE_VUSB_CPU_WR_OFFSET;
     op_reg.base = (char *)vusb->base + LS_PCOE_VUSB_XHCI_OP_OFFSET + LS_PCIE_VUSB_CPU_WR_OFFSET;
     rt_reg.base = (char *)vusb->base + LS_PCOE_VUSB_XHCI_RT_OFFSET + LS_PCIE_VUSB_CPU_WR_OFFSET;
     db_reg.base = (char *)vusb->base + LS_PCOE_VUSB_XHCI_DB_OFFSET + LS_PCIE_VUSB_CPU_WR_OFFSET;
@@ -2929,15 +3026,12 @@ static int pcie_vusb_init(struct ls_pcie_vusb *vusb)
     reg->ctrl.data_overrun_int_en = 1;
     reg->ctrl.event_thres = 0;
     reg->ctrl.time_count_en = 1;
+    vusb->status = USBSTS_HCH;
 
     INIT_LIST_HEAD(&vusb->reg_list);
-
-    pcie_vusb_reg_init((char *)vusb->base + LS_PCIE_VUSB_CPU_WR_OFFSET);
+    pcie_vusb_reg_init(vusb->base);
     pcie_vusb_ops_init(vusb);
-
     INIT_KFIFO(vusb->fifo);
-    init_waitqueue_head(&vusb->wq);
-    vusb->thread = kthread_run(pcie_vusb_thread, vusb, "pcie_vusb");
 
     return 0;
 }
@@ -2990,9 +3084,16 @@ static int ls_pcie_vusb_probe(struct platform_device *pdev)
 
     platform_set_drvdata(pdev, vusb);
 
+    mutex_init(&vusb->event_ring.lock);
+    mutex_init(&vusb->dma_chan.read_lock);
+    mutex_init(&vusb->dma_chan.write_lock);
+
     /* init ep req list and workqueue */
     for (int i = 0; i < ARRAY_SIZE(vusb->slot); i++) {
+        spin_lock_init(&vusb->slot[i].lock);
         INIT_WORK(&vusb->slot[i].work, ls_pcie_vusb_slot_work);
+        INIT_WORK(&vusb->slot[i].complete_work, ls_pcie_vusb_complete_work);
+        INIT_LIST_HEAD(&vusb->slot[i].complete_list);
         vusb->slot[i].address = 0xff;
         /* ep token list init */
         for (int j = 0; j < ARRAY_SIZE(vusb->slot[i].ep); j++) {
@@ -3000,27 +3101,41 @@ static int ls_pcie_vusb_probe(struct platform_device *pdev)
             INIT_LIST_HEAD(&vusb->slot[i].ep[j].ep_req);
         }
     }
+
     for (int i = 0; i < ARRAY_SIZE(vusb->port); i++) {
         spin_lock_init(&vusb->port[i].lock);
         vusb->port[i].portsc = (PLS_RX_DETECT << PORTSC_PLS_SHIFT) | PORTSC_PP;
     }
 
-    vusb_wq = alloc_workqueue("vusb-wq", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+    vusb->setup_wq = alloc_workqueue("vusb-setup", 0, 0);
+    vusb->slot_wq = alloc_workqueue("vusb-slot", 0, 0);
+    if (!vusb->setup_wq || !vusb->slot_wq) {
+        if (vusb->setup_wq)
+            destroy_workqueue(vusb->setup_wq);
+        if (vusb->slot_wq)
+            destroy_workqueue(vusb->slot_wq);
+        dev_err(&pdev->dev, "alloc workqueue fail\n");
+        return -ENOMEM;
+    }
 
     irq = platform_get_irq(pdev, 0);
     if (irq < 0) {
         dev_err(&pdev->dev, "get irq fail\n");
         return irq;
     }
+    vusb->irq = irq;
 
-    ret = devm_request_irq(&pdev->dev, irq, ls_pcie_vusb_irq, 0,
-                dev_name(&pdev->dev), vusb);
+    pcie_vusb_init(vusb);
+
+    ret = devm_request_threaded_irq(&pdev->dev, irq, ls_pcie_vusb_irq,
+                    ls_pcie_vusb_irq_thread, 0,
+                    dev_name(&pdev->dev), vusb);
 
     if (ret < 0) {
         dev_err(&pdev->dev, "cannot request irq\n");
         return ret;
     }
-    pcie_vusb_init(vusb);
+
     ret = of_platform_populate(pdev->dev.of_node, NULL, NULL, &pdev->dev);
     if (ret < 0) {
         dev_err(&pdev->dev, "of_platform_populate fail\n");
@@ -3046,22 +3161,26 @@ static void ls_pcie_vusb_remove(struct platform_device *pdev)
 {
     struct ls_pcie_vusb *vusb =  platform_get_drvdata(pdev);
 
-    printk("wait thread exit\n");
+    if (vusb->irq >= 0)
+        devm_free_irq(&pdev->dev, vusb->irq, vusb);
 
-    if (vusb->thread)
-        kthread_stop(vusb->thread);
+    pcie_vusb_deinit(vusb);
 
-    printk("destroy workqueue!!\n");
-    destroy_workqueue(vusb_wq);
+    for (int i = 0; i < ARRAY_SIZE(vusb->slot); i++) {
+        vusb->slot[i].address = 0xff;
+        vusb->slot[i].state = SLOT_STATE_DISABLE;
+    }
+    destroy_workqueue(vusb->slot_wq);
+    destroy_workqueue(vusb->setup_wq);
 
     printk("release dma chan!!\n");
-    spin_lock(&vusb->dma_chan.read_lock);
+    mutex_lock(&vusb->dma_chan.read_lock);
     ls_pcie_dma_release_chan(vusb->dma_chan.read);
-    spin_unlock(&vusb->dma_chan.read_lock);
+    mutex_unlock(&vusb->dma_chan.read_lock);
 
-    spin_lock(&vusb->dma_chan.write_lock);
+    mutex_lock(&vusb->dma_chan.write_lock);
     ls_pcie_dma_release_chan(vusb->dma_chan.write);
-    spin_unlock(&vusb->dma_chan.write_lock);
+    mutex_unlock(&vusb->dma_chan.write_lock);
 
     printk("free dma res!!\n");
     dma_free_coherent(vusb->pcie->pci.dev, sizeof (*vusb->dcbaa), vusb->dcbaa, vusb->dcbaa->dma);
@@ -3081,7 +3200,6 @@ static void ls_pcie_vusb_remove(struct platform_device *pdev)
     }
 
     printk("deinit vusb!!\n");
-    pcie_vusb_deinit(vusb);
 }
 
 static const struct of_device_id ls_pcie_vusb_match_table[] = {

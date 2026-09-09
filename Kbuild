@@ -14,7 +14,7 @@ obj-m += pcie-vhub.o
 pcie-vhub-objs :=  pcie_vhub/vhub.o pcie_vhub/dev.o pcie_vhub/ep.o
 
 obj-m += ls-vhub.o
-ls-vhub-objs :=  vhub/vhub.o vhub/dev.o vhub/ep_pool.o vhub/ep0.o vhub/epn.o vhub/debugfs.o
+ls-vhub-objs :=  vhub/vhub.o vhub/dev.o vhub/ep_pool.o vhub/ep0.o vhub/epn.o vhub/debugfs.o vhub/trace.o
 
 ccflags-y := \
 	-I$(srctree)/drivers/char/ipmi/ \

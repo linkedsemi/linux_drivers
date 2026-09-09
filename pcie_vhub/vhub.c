@@ -391,19 +391,16 @@ static int ls_pcie_vhub_std_req(struct ls_pcie_vhub *vhub, struct usb_ctrlreques
 
 static int ls_pcie_vhub_hub_status(struct ls_pcie_vhub *vhub)
 {
-    printk("ls_pcie_vhub_hub_status!!\n");
     return ls_pcie_vhub_ep0_submit(vhub, "\0\0\0\0", 4, false);
 }
 
 static int ls_pcie_vhub_port_status(struct ls_pcie_vhub *vhub, uint8_t port_index)
 {
     uint32_t raw;
-    /* get port status */
     if (!port_index || port_index > vhub->ports_num)
         return -EINVAL;
 
     struct ls_pcie_vhub_port *port = &vhub->ports[port_index - 1];
-    printk("ls_pcie_vhub_port_status, %d %d!!\n", port->portsc.status, port->portsc.change);
     raw = port->portsc.raw;
 
     return ls_pcie_vhub_ep0_submit(vhub, &raw, 4, false);
@@ -435,7 +432,6 @@ static int ls_pcie_vuhub_port_reset(struct ls_pcie_vhub *vhub, uint8_t port_inde
 
 static int ls_pcie_vuhub_port_suspend(struct ls_pcie_vhub *vhub, uint8_t port_index)
 {
-    /* update port status */
     return 0;
 }
 
@@ -445,7 +441,6 @@ static int ls_pcie_vhub_set_port_feature(struct ls_pcie_vhub *vhub, uint8_t port
     struct ls_pcie_vhub_port *port;
 
     if (port_idx == 0 || port_idx > vhub->ports_num) {
-        /* stall*/
         return -EINVAL;
     }
     port_idx--;
@@ -658,39 +653,31 @@ static int vhub_set_address(struct ls_pcie_vusb_dev *vdev, uint8_t addr)
     if (addr == LS_PCIE_VHUB_ADDR_DEFAULT || addr >= 128)
         return -EINVAL;
 
-    if (vdev->addr == addr) {
-        /* is vhub, nothing to do */
-    } else {
-        struct usb_ctrlrequest ctrl = {
-            .bRequestType = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
-            .bRequest = USB_REQ_SET_ADDRESS,
-            .wValue = addr,
-            .wIndex = 0,
-            .wLength = 0
-        };
-
-        /*
-         * At this stage the downstream device is still at USB default address
-         * and tracked by setup_dev; do not resolve by target addr here.
-         */
-        dev = ls_pcie_vhub_get_setup_dev(vhub);
-        /* notify the device */
-        if (dev) {
-            printk("vhub_set_address: addr = %d, port_index = %d\n", addr, dev->port_index);
-            ret = ls_pcie_vhub_dev_setup(dev, &ctrl);
-            if (ret)
-                return ret;
-            /*
-             * After a successful SET_ADDRESS the device leaves default-address
-             * stage; clear setup_dev and wait for next port-reset to arm it.
-             */
-            if (vhub->setup_dev == dev)
-                vhub->setup_dev = NULL;
-        } else {
-            printk("can't find setup dev for addr %d\n", addr);
-            return -ENODEV;
-        }
+    if (vdev->addr == 0) {
+        vdev->addr = addr;
+        return 0;
     }
+
+    dev = ls_pcie_vhub_get_setup_dev(vhub);
+    if (!dev) {
+        printk("can't find setup dev for addr %d\n", addr);
+        return -ENODEV;
+    }
+
+    struct usb_ctrlrequest ctrl = {
+        .bRequestType = USB_DIR_OUT | USB_TYPE_STANDARD | USB_RECIP_DEVICE,
+        .bRequest = USB_REQ_SET_ADDRESS,
+        .wValue = addr,
+        .wIndex = 0,
+        .wLength = 0
+    };
+
+    ret = ls_pcie_vhub_dev_setup(dev, &ctrl);
+    if (ret)
+        return ret;
+
+    if (vhub->setup_dev == dev)
+        vhub->setup_dev = NULL;
 
     return 0;
 }
@@ -725,10 +712,6 @@ static int ls_pcie_vhub_ep_init(struct ls_pcie_vhub *vhub)
 
     vhub->ep0.vhub = vhub;
     vhub->ep1.vhub = vhub;
-    refcount_set(&vhub->ep0.ep_req.refcnt, 1);
-    refcount_set(&vhub->ep1.ep_req.refcnt, 1);
-    atomic_set(&vhub->ep0.ep_req.cancelled, 0);
-    atomic_set(&vhub->ep1.ep_req.cancelled, 0);
 
     return 0;
 }
@@ -952,4 +935,3 @@ static ssize_t debug_cmd_show(struct device *dev,
 
     return len;
 }
-
